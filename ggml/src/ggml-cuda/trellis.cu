@@ -246,14 +246,17 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
     const float * pre = static_cast<const float *>(o.pre->data);
     const float * post = static_cast<const float *>(o.post->data);
     const tq_matrix m = o.matrix();
-#ifdef TQ_HAS_GEMV_DP4A_F32
-    const bool packed = rows == 1 && K % QK8_1 == 0;
-    const bool had128 = packed && o.cols_kind == 1 && o.cols_block == 128;
+    constexpr int gemv_rows = 8;
+#ifdef TQ_HAS_GEMV_DP4A_F32_BATCH
+    const bool packed = rows <= gemv_rows && K % QK8_1 == 0;
+#elif defined(TQ_HAS_GEMV_DP4A_F32)
+    const bool packed = rows == 1 && K % QK8_1 == 0 && (o.cols_kind != 0 || pre == nullptr);
 #else
-    const bool had128 = false;
+    const bool packed = false;
 #endif
+    const bool had128 = packed && o.in_fused();
     ggml_cuda_pool_alloc<float> xbuf(ctx.pool());
-    if (o.pin != nullptr || (o.cols_kind != 0 && !had128) || (rows <= 8 && !had128)) {
+    if (o.pin != nullptr || (o.cols_kind != 0 && !had128) || (rows <= gemv_rows && !packed && pre != nullptr)) {
         xbuf.alloc(size_t(K) * rows);
     }
     if (o.pin != nullptr) {
@@ -278,13 +281,18 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         ybuf.alloc(size_t(N) * rows);
         y = ybuf.ptr;
     }
-#ifdef TQ_HAS_GEMV_DP4A_F32
-    if (packed && (had128 || pre == nullptr)) {
+#ifdef TQ_HAS_GEMV_DP4A_F32_BATCH
+    if (packed) {
+        ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(K / 16) * rows);
+        TRELLIS_CHECK(tq_gemv_dp4a_f32_batch(&m, x, xs, rows, pre, had128, q8.ptr, y, stream));
+    } else
+#elif defined(TQ_HAS_GEMV_DP4A_F32)
+    if (packed) {
         ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), K / 16);
         TRELLIS_CHECK(tq_gemv_dp4a_f32(&m, x, pre, had128, q8.ptr, y, stream));
     } else
 #endif
-    if (rows <= 8) {
+    if (rows <= gemv_rows) {
         if (pre != nullptr) {
             const auto count = int64_t(K) * rows;
             trellis_scale_rows<<<(count + 255) / 256, 256, 0, stream>>>(x, xs, pre, xbuf.ptr, K, count);

@@ -339,7 +339,7 @@ int main(int argc, char ** argv) {
             for (int columns : {1, 7}) { run(cpu, bits, mode, columns); }
         }
     }
-    const std::vector<int> device_columns = volta ? std::vector<int>{1, 4, 7, 8, 9, 35} : std::vector<int>{1, 7, 35};
+    const std::vector<int> device_columns = volta ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 35} : std::vector<int>{1, 7, 35};
     for (int bits = 1; bits <= 6; ++bits) {
         for (int mode = 0; mode < 9; ++mode) {
             for (int columns : device_columns) { run_device(device, bits, mode, columns, volta); }
