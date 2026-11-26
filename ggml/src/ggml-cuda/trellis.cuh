@@ -5,7 +5,7 @@
 // trellis fork: GGML_OP_TRELLIS (ggml_trellis_mul_mat) through libtrellis
 void ggml_cuda_op_trellis(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-bool ggml_cuda_trellis_supported(const ggml_tensor * op);
+bool ggml_cuda_trellis_supported(const ggml_tensor * op, int cc = GGML_CUDA_CC_AMPERE);
 
 static const int TRELLIS_GROUP_MAX = 8; // tq_gemv_group's members
 

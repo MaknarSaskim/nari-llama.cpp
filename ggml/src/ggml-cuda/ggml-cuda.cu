@@ -4416,7 +4416,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // trellis fork: an MLP's up/gate, swiglu and down as one chain; consecutive coded linears of one x as an input group
-    if (node->op == GGML_OP_TRELLIS && cuda_ctx->stream_context().concurrent_events.empty()) {
+    if (node->op == GGML_OP_TRELLIS && ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_AMPERE &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
         if (ggml_cuda_trellis_mlp_chain(cgraph, i) == 4) {
             ggml_cuda_op_trellis_mlp_chain(*cuda_ctx, cgraph->nodes + i);
             return 3;
@@ -6364,8 +6365,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return false;
             }
         case GGML_OP_TRELLIS:
-            // trellis fork: libtrellis's GEMV / GEMM need sm_80+ (the loader probes this op for a coded weight)
-            return ggml_cuda_trellis_supported(op) && ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_CC_AMPERE;
+            return ggml_cuda_trellis_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_TRELLIS_GET_ROWS:
             return false; // trellis fork: the coded embedding stays in host memory (CPU op)
         case GGML_OP_MUL_MAT:
