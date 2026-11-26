@@ -121,7 +121,7 @@ static void run(ggml_backend_t backend, int bits, int mode, int columns) {
 
 // Device tests use backend allocations and transfers, never tensor->data for device results.
 static void run_device(ggml_backend_t backend, int bits, int mode, int columns, bool volta) {
-    const int K = mode == 4 ? 192 : mode == 5 ? 1088 : mode == 6 ? 384 : mode == 8 ? 272 : 256;
+    const int K = mode == 9 ? 16384 : mode == 4 ? 192 : mode == 5 ? 1088 : mode == 6 ? 384 : mode == 8 ? 272 : 256;
     const int N = mode == 4 ? 320 : mode == 5 ? 1088 : mode == 6 ? 640 : mode == 8 ? 304 : 128;
     if (verbose) {
         std::printf("%s: TRL%d mode=%d K=%d N=%d tokens=%d\n", ggml_backend_name(backend), bits, mode, K, N, columns);
@@ -143,6 +143,7 @@ static void run_device(ggml_backend_t backend, int bits, int mode, int columns, 
     if (mode == 1 || mode == 2 || mode == 7) { desc[0] = desc[3] = 1; desc[1] = desc[4] = 128; }
     if (mode >= 3 && mode <= 6) { desc[0] = desc[3] = 2; }
     if (mode == 6) { desc[2] = desc[5] = 2; desc[6] = 2; desc[7] = 256; desc[8] = 384; }
+    if (mode == 9) { desc[3] = 1; desc[4] = K; }
     const int nd = 7 + desc[6];
     const bool permute = mode >= 2;
     auto * y = ggml_trellis_mul_mat(ctx, w, x, scale, pre, post, permute ? pin : nullptr, permute ? pout : nullptr, desc, nd);
@@ -343,6 +344,9 @@ int main(int argc, char ** argv) {
         for (int mode = 0; mode < 9; ++mode) {
             for (int columns : device_columns) { run_device(device, bits, mode, columns, volta); }
         }
+    }
+    if (volta) {
+        for (int columns : {1, 9}) { run_device(device, 2, 9, columns, true); }
     }
     for (bool bands : {false, true}) {
         for (int columns : {1, 7, 35}) {

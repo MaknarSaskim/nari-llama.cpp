@@ -325,7 +325,9 @@ cudaError_t set_smem(int bytes) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (bytes <= 48 * 1024 || (dev >= 0 && dev < 64 && done[dev].load(std::memory_order_acquire))) return cudaSuccess;
-    const cudaError_t e = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024);
+    // The largest rotation needs 64 KiB, within Volta's 96 KiB limit.
+    const int limit = tq::device_cc() == 70 ? 64 * 1024 : 99 * 1024;
+    const cudaError_t e = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
     if (e == cudaSuccess && dev >= 0 && dev < 64) done[dev].store(true, std::memory_order_release);
     return e;
 }
