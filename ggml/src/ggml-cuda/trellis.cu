@@ -246,8 +246,14 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
     const float * pre = static_cast<const float *>(o.pre->data);
     const float * post = static_cast<const float *>(o.post->data);
     const tq_matrix m = o.matrix();
+#ifdef TQ_HAS_GEMV_DP4A_F32
+    const bool packed = rows == 1 && K % QK8_1 == 0;
+    const bool had128 = packed && o.cols_kind == 1 && o.cols_block == 128;
+#else
+    const bool had128 = false;
+#endif
     ggml_cuda_pool_alloc<float> xbuf(ctx.pool());
-    if (o.pin != nullptr || o.cols_kind != 0 || rows <= 8) {
+    if (o.pin != nullptr || (o.cols_kind != 0 && !had128) || (rows <= 8 && !had128)) {
         xbuf.alloc(size_t(K) * rows);
     }
     if (o.pin != nullptr) {
@@ -255,7 +261,7 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         x = xbuf.ptr;
         xs = K;
     }
-    if (o.cols_kind != 0) {
+    if (o.cols_kind != 0 && !had128) {
         if (o.cols_kind == 1) {
             TRELLIS_CHECK(tq_rht(x, xs, xbuf.ptr, K, rows, K, o.cols_block, pre, nullptr, stream));
         } else {
@@ -272,6 +278,12 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         ybuf.alloc(size_t(N) * rows);
         y = ybuf.ptr;
     }
+#ifdef TQ_HAS_GEMV_DP4A_F32
+    if (packed && (had128 || pre == nullptr)) {
+        ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), K / 16);
+        TRELLIS_CHECK(tq_gemv_dp4a_f32(&m, x, pre, had128, q8.ptr, y, stream));
+    } else
+#endif
     if (rows <= 8) {
         if (pre != nullptr) {
             const auto count = int64_t(K) * rows;
