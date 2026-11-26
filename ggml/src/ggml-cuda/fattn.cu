@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
@@ -198,6 +200,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         }
     }
 
+    if constexpr (DKQ == 256 && DV == 256 && ncols2 == 2) {
+        const char * mode = std::getenv("NARIQ_FA_TRIAL");
+        if (cc == GGML_CUDA_CC_VOLTA && Q->ne[1] >= 128 && mode && std::strcmp(mode, "ncols32") == 0) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16, 2>(ctx, dst);
+            return;
+        }
+    }
+
     if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
             (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst);
@@ -243,6 +253,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     // On Volta the GQA optimizations aren't as impactful vs. minimizing wasted compute:
     if (cc == GGML_CUDA_CC_VOLTA) {
+        if constexpr (DKQ == 256 && DV == 256) {
+            const char * mode = std::getenv("NARIQ_FA_TRIAL");
+            if (Q->ne[1] >= 128 && use_gqa_opt && mode && std::strcmp(mode, "gqa8") == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
+                return;
+            }
+        }
+
         if (use_gqa_opt && gqa_ratio % 8 == 0) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
             return;
@@ -738,6 +756,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        const char * mode = std::getenv("NARIQ_FA_TRIAL");
+        if (Q->ne[0] == 256 && Q->ne[1] >= 128 && mode && std::strcmp(mode, "tile") == 0) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }

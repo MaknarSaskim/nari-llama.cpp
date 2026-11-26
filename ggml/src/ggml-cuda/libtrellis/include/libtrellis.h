@@ -68,6 +68,8 @@ tq_matrix tq_matrix_rows(const void* codes, int bits, int K, int N, const void* 
 #define TQ_V 1
 int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dtype out_type, int64_t ld,
               void* stream);
+int tq_decode_transposed_f16(const tq_matrix* m, int n0, int n_rows, void* out, void* stream);
+int tq_volta_gemm_fused(const tq_matrix* m, const void* half_rows, int rows, float* out, void* stream);
 
 #define TQ_HAS_GET_ROWS 1
 // Decode the requested output rows as contiguous f32, with optional 128-point input Hadamard.
@@ -169,6 +171,7 @@ int tq_rht(const float* x, int64_t x_stride, float* y, int64_t y_stride, int row
 // tq_rht of one gathered row: y = H_b (pre * x[idx]) on each run of `block` entries (256-4096), the same bits as a
 // gather followed by tq_rht. idx: n int32 indices into x. y must not overlap x.
 int tq_rht_gather(const float* x, const int32_t* idx, float* y, int n, int block, const float* pre, void* stream);
+int tq_rht_f16(const float* x, int64_t xs, void* y, int rows, int n, int block, const float* pre, void* stream);
 
 // tq_rht of n <= 8 single rows (vectors y[i] of len[i] entries) that share one block (256-4096), in place, in one
 // launch: y[i] = post[i] * H_b(y[i]) on each run of `block` entries, the same bits as one tq_rht per vector. post: n

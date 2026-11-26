@@ -1309,6 +1309,9 @@ struct cmd_params_instance {
         llama_context_params cparams = llama_context_default_params();
 
         cparams.n_ctx           = n_prompt + n_gen + n_depth;
+        if (const char * ctx = std::getenv("NARIQ_BENCH_CTX")) {
+            cparams.n_ctx = std::max<uint32_t>(cparams.n_ctx, std::stoul(ctx));
+        }
         cparams.n_batch         = n_batch;
         cparams.n_ubatch        = n_ubatch;
         cparams.type_k          = type_k;

@@ -93,8 +93,8 @@ __device__ __forceinline__ void smem_stages(float* s, int len, int p, int h0) {
 }
 
 // ---- tq_rht, blocks up to 128: one warp per chunk of S = 32 E entries, straight from global memory ----------------
-template <int E>
-__global__ void __launch_bounds__(256) rht_warp_k(const float* x, int64_t xs, float* y,
+template <int E, typename T = float>
+__global__ void __launch_bounds__(256) rht_warp_k(const float* x, int64_t xs, T* y,
                                                    int64_t ys, int rows, int n, int block, float c,
                                                    const float* __restrict__ pre, const float* __restrict__ post) {
     constexpr int S = 32 * E;
@@ -111,18 +111,18 @@ __global__ void __launch_bounds__(256) rht_warp_k(const float* x, int64_t xs, fl
         v[e] = k < n ? (pre != nullptr ? xr[k] * pre[k] : xr[k]) : 0.f;
     }
     warp_stages<E>(v, block, lane);
-    float* yr = y + row * ys;
+    T* yr = y + row * ys;
 #pragma unroll
     for (int e = 0; e < E; ++e) {
         const int k = k0 + lane + 32 * e;
-        if (k < n) yr[k] = post != nullptr ? v[e] * c * post[k] : v[e] * c;
+        if (k < n) yr[k] = T(post != nullptr ? v[e] * c * post[k] : v[e] * c);
     }
 }
 
 // ---- tq_rht, blocks 256-16384: one CTA of block / (32 E) warps per (row, block) -----------------------------------
 // Every entry is read before the first barrier and written after the last, by this CTA only: in place is safe.
-template <int E>
-__global__ void __launch_bounds__(1024) rht_cta_k(const float* x, int64_t xs, float* y,
+template <int E, typename T = float>
+__global__ void __launch_bounds__(1024) rht_cta_k(const float* x, int64_t xs, T* y,
                                                    int64_t ys, int block, float c, const float* __restrict__ pre,
                                                    const float* __restrict__ post) {
     extern __shared__ float s[];
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(1024) rht_cta_k(const float* x, int64_t xs, fl
     const int64_t row = blockIdx.y;
     const int k0 = blockIdx.x * block;
     const float* xr = x + row * xs + k0;
-    float* yr = y + row * ys + k0;
+    T* yr = y + row * ys + k0;
     float v[E];
 #pragma unroll
     for (int e = 0; e < E; ++e) {
@@ -142,14 +142,14 @@ __global__ void __launch_bounds__(1024) rht_cta_k(const float* x, int64_t xs, fl
 #pragma unroll
         for (int e = 0; e < E; ++e) {
             const int k = lane + 32 * e;
-            yr[k] = post != nullptr ? v[e] * c * post[k0 + k] : v[e] * c;
+            yr[k] = T(post != nullptr ? v[e] * c * post[k0 + k] : v[e] * c);
         }
         return;
     }
 #pragma unroll
     for (int e = 0; e < E; ++e) s[32 * E * warp + lane + 32 * e] = v[e];
     smem_stages(s, block, block, 32 * E);
-    for (int i = threadIdx.x; i < block; i += blockDim.x) yr[i] = post != nullptr ? s[i] * c * post[k0 + i] : s[i] * c;
+    for (int i = threadIdx.x; i < block; i += blockDim.x) yr[i] = T(post != nullptr ? s[i] * c * post[k0 + i] : s[i] * c);
 }
 
 // One row, one CTA per block of B entries (256-4096): tq::rht_row_stages, then y = post * c * H_B(...). GATHER: x[idx[k]]
@@ -401,6 +401,35 @@ int tq_rht(const float* x, int64_t x_stride, float* y, int64_t y_stride, int row
             }
     }
     return tq::check(e, "tq_rht launch");
+}
+
+int tq_rht_f16(const float* x, int64_t xs, void* y, int rows, int n, int block, const float* pre, void* stream) {
+    if (!x || !y || rows <= 0 || rows > 65535 || block < 16 || block > RHT_MAX || (block & (block - 1)) ||
+        n <= 0 || n % block || xs < n) {
+        return tq::fail(TQ_E_ARG, "invalid FP16 RHT shape");
+    }
+    auto* out = static_cast<__half*>(y);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    const float norm = 1.f / std::sqrt(float(block));
+    if (block <= 128) {
+        const auto chunks = int64_t(rows) * ((n + 127) / 128);
+        rht_warp_k<4, __half><<<unsigned((chunks + 7) / 8), 256, 0, cuda_stream>>>(x, xs, out, n, rows, n, block, norm, pre, nullptr);
+    } else {
+        const size_t shared_bytes = size_t(block) * sizeof(float);
+#define TQ_RHT_HALF_CTA(E) do { \
+        if (auto e = set_smem<rht_cta_k<E, __half>>(shared_bytes)) return tq::check(e, "rht_f16 shared memory"); \
+        rht_cta_k<E, __half><<<dim3(n / block, rows), block / E, shared_bytes, cuda_stream>>>(x, xs, out, n, block, norm, pre, nullptr); \
+    } while (0)
+        if (block <= 4096) {
+            TQ_RHT_HALF_CTA(4);
+        } else if (block <= 8192) {
+            TQ_RHT_HALF_CTA(8);
+        } else {
+            TQ_RHT_HALF_CTA(16);
+        }
+#undef TQ_RHT_HALF_CTA
+    }
+    return tq::check(cudaGetLastError(), "tq_rht_f16");
 }
 
 int tq_rht_gather(const float* x, const int32_t* idx, float* y, int n, int block, const float* pre, void* stream) {

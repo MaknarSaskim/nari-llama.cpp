@@ -2,6 +2,7 @@
 // Copyright Nari Labs
 // libtrellis: decode to dense (tq_decode) and tile repacking (tq_repack).
 #include <cuda_bf16.h>
+#include <mma.h>
 
 #include <cstdio>
 
@@ -24,7 +25,7 @@ constexpr int DSTRIDE = 132;  // floats per staged row (128 + 4)
 // One CTA: output tile row n_tile (16 rows) x input tiles 8 blockIdx.x .. + 7. Warp w decodes tile (8 blockIdx.x + w,
 // n_tile) into shared memory (fp32: v, or the exact product v * s16), then the CTA stores the 16 x 128 block with
 // coalesced 16-byte stores.
-template <int K, typename T>
+template <int K, typename T, bool TRANSPOSE = false>
 __global__ void __launch_bounds__(32 * DW) decode_k(const uint32_t* __restrict__ codes, int kt, int64_t sk, int64_t sn,
                                                      const __half* __restrict__ s16, uint32_t mult, int what, int nt0,
                                                      T* __restrict__ out, int64_t ld, int in_dim, int vec) {
@@ -51,6 +52,21 @@ __global__ void __launch_bounds__(32 * DW) decode_k(const uint32_t* __restrict__
         }
     }
     __syncthreads();
+    if constexpr (TRANSPOSE) {
+        const int c = threadIdx.x / 2;
+        const int r0 = (threadIdx.x % 2) * 8;
+        const int k = blockIdx.x * 128 + c;
+        if (k < in_dim) {
+            alignas(16) __half values[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                values[e] = __float2half_rn(tile[(r0 + e) * DSTRIDE + c]);
+            }
+            auto* dst = reinterpret_cast<__half*>(out) + int64_t(k) * ld + blockIdx.y * 16 + r0;
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(values);
+        }
+        return;
+    }
     // thread t stores 8 consecutive outputs of row t / 16
     const int r = threadIdx.x / 16, c0 = (threadIdx.x % 16) * 8, k0 = blockIdx.x * 128 + c0;
     if (k0 >= in_dim) return;
@@ -72,7 +88,7 @@ __global__ void __launch_bounds__(32 * DW) decode_k(const uint32_t* __restrict__
     }
 }
 
-template <int K>
+template <int K, bool TRANSPOSE = false>
 cudaError_t launch_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dtype ot, int64_t ld,
                           cudaStream_t s) {
     const int kt = m->K / 16;
@@ -92,10 +108,92 @@ cudaError_t launch_decode(const tq_matrix* m, int what, int n0, int n_rows, void
                                                               static_cast<__nv_bfloat16*>(out), ld, m->K, vec);
             break;
         default:
-            decode_k<K, __half><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16, m->mult,
+            decode_k<K, __half, TRANSPOSE><<<grid, block, 0, s>>>(codes, kt, m->tile_stride_k, m->tile_stride_n, s16, m->mult,
                                                        what, n0 / 16, static_cast<__half*>(out), ld, m->K, vec);
     }
     return cudaGetLastError();
+}
+
+
+template <int BITS>
+__global__ void __launch_bounds__(256) tq_volta_fused_gemm_k(tq_matrix m, const __half* x, float* y, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda::wmma;
+    constexpr int BM = 64, BT = 128, BK = 32, S = BK + 8;
+    constexpr int WORDS = 8 * BITS;
+    constexpr int FRAGMENTS = (BM * BT) / (16 * 16 * 8);
+    __shared__ __align__(32) __half w_sh[BM][S];
+    __shared__ __align__(32) __half x_sh[BT][S];
+
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int out_first = blockIdx.x * BM, token_first = blockIdx.y * BT;
+    const int out_fragment = warp % (BM / 16);
+    const auto* codes = static_cast<const uint32_t*>(m.codes);
+    const auto* scales = static_cast<const __half*>(m.block_scale);
+    const tq::Plan<BITS> plan(lane);
+    fragment<accumulator, 16, 16, 16, float> value[FRAGMENTS];
+#pragma unroll
+    for (int f = 0; f < FRAGMENTS; ++f) {
+        fill_fragment(value[f], 0.f);
+    }
+
+    for (int k0 = 0; k0 < m.K; k0 += BK) {
+        const int out_tile = warp / (BK / 16);
+        const int k_tile = k0 / 16 + warp % (BK / 16);
+        const int out_index = out_first / 16 + out_tile;
+        int decoded[8] = {};
+        float scale = 0.f;
+        if (out_index < m.N / 16) {
+            const uint32_t* data = codes + (int64_t(out_index) * m.tile_stride_n + int64_t(k_tile) * m.tile_stride_k) * WORDS;
+            uint32_t words[2 * tq::Plan<BITS>::ANCH];
+#pragma unroll
+            for (int a = 0; a < tq::Plan<BITS>::ANCH; ++a) {
+                words[2 * a] = __ldg(data + plan.lo[a]);
+                words[2 * a + 1] = __ldg(data + plan.hi[a]);
+            }
+            tq::decode_ints<BITS>(words, plan, m.mult, decoded);
+            scale = __half2float(scales[k_tile]);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int r = 16 * out_tile + (lane >> 2) + 8 * (e >> 2);
+            const int c = 16 * (warp % (BK / 16)) + 2 * (lane & 3) + 8 * ((e >> 1) & 1) + (e & 1);
+            w_sh[r][c] = __float2half_rn(decoded[e] * scale);
+        }
+
+        for (int i = threadIdx.x; i < BT * BK / 8; i += blockDim.x) {
+            const int token = i / (BK / 8), k = 8 * (i % (BK / 8));
+            uint4 data{};
+            if (token_first + token < rows) {
+                data = *reinterpret_cast<const uint4*>(x + int64_t(token_first + token) * m.K + k0 + k);
+            }
+            *reinterpret_cast<uint4*>(&x_sh[token][k]) = data;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int k = 0; k < BK; k += 16) {
+            fragment<matrix_a, 16, 16, 16, __half, row_major> w;
+            load_matrix_sync(w, &w_sh[out_fragment * 16][k], S);
+#pragma unroll
+            for (int f = 0; f < FRAGMENTS; ++f) {
+                const int token_fragment = (warp + 8 * f) / (BM / 16);
+                fragment<matrix_b, 16, 16, 16, __half, col_major> a;
+                load_matrix_sync(a, &x_sh[token_fragment * 16][k], S);
+                mma_sync(value[f], w, a, value[f]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int f = 0; f < FRAGMENTS; ++f) {
+        const int token = token_first + 16 * ((warp + 8 * f) / (BM / 16));
+        const int channel = out_first + 16 * out_fragment;
+        if (token < rows && channel < m.N) {
+            store_matrix_sync(y + int64_t(token) * m.N + channel, value[f], m.N, mem_col_major);
+        }
+    }
+#endif
 }
 
 template <int BITS>
@@ -197,6 +295,49 @@ int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dt
         default: e = launch_decode<6>(m, what, n0, n_rows, out, out_type, ld, s); break;
     }
     return tq::check(e, "tq_decode launch");
+}
+
+
+int tq_decode_transposed_f16(const tq_matrix* m, int n0, int n_rows, void* out, void* stream) {
+    if (int e = tq::check_matrix(m, 16, "tq_decode_transposed_f16")) return e;
+    if (n0 < 0 || n_rows <= 0 || n0 % 16 || n_rows % 16 || n0 > m->N - n_rows || !out ||
+        reinterpret_cast<uintptr_t>(out) % 16 != 0) {
+        return tq::fail(TQ_E_ARG, "invalid transposed decode range or buffer");
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    cudaError_t error = cudaErrorInvalidValue;
+#define TQ_TRANSPOSE_CASE(BITS) case BITS: error = launch_decode<BITS, true>(m, TQ_W, n0, n_rows, out, TQ_F16, n_rows, s); break
+    switch (m->bits) {
+        TQ_TRANSPOSE_CASE(1);
+        TQ_TRANSPOSE_CASE(2);
+        TQ_TRANSPOSE_CASE(3);
+        TQ_TRANSPOSE_CASE(4);
+        TQ_TRANSPOSE_CASE(5);
+        TQ_TRANSPOSE_CASE(6);
+    }
+#undef TQ_TRANSPOSE_CASE
+    return tq::check(error, "tq_decode_transposed_f16");
+}
+
+int tq_volta_gemm_fused(const tq_matrix* m, const void* half_rows, int rows, float* out, void* stream) {
+    if (int e = tq::check_matrix(m, 32, "tq_volta_gemm_fused")) return e;
+    if (rows <= 0 || rows % 16 || !half_rows || !out || !m->block_scale) {
+        return tq::fail(TQ_E_ARG, "invalid tiled GEMM inputs");
+    }
+    const dim3 grid((m->N + 63) / 64, (rows + 127) / 128);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* x = static_cast<const __half*>(half_rows);
+#define TQ_FUSED_CASE(BITS) case BITS: tq_volta_fused_gemm_k<BITS><<<grid, 256, 0, s>>>(*m, x, out, rows); break
+    switch (m->bits) {
+        TQ_FUSED_CASE(1);
+        TQ_FUSED_CASE(2);
+        TQ_FUSED_CASE(3);
+        TQ_FUSED_CASE(4);
+        TQ_FUSED_CASE(5);
+        TQ_FUSED_CASE(6);
+    }
+#undef TQ_FUSED_CASE
+    return tq::check(cudaGetLastError(), "tq_volta_gemm_fused");
 }
 
 int tq_get_rows(const tq_matrix* m, const int32_t* ids, int rows, const float* pre, const float* post,

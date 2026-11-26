@@ -29,6 +29,8 @@ bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc) {
 #include "unary.cuh"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 #define TRELLIS_CHECK(call)                                                                   \
     do {                                                                                      \
@@ -216,25 +218,67 @@ static __global__ void trellis_scale_rows(const float * src, int64_t stride, con
     }
 }
 
+static bool trellis_trial(const char * expected) {
+    const char * mode = std::getenv("NARIQ_TRELLIS_TRIAL");
+    return mode && std::strcmp(mode, expected) == 0;
+}
+
+static __global__ void trellis_half_to_float(const half * src, float * dst, int n, int ld, int64_t count) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        dst[(i / n) * ld + i % n] = __half2float(src[i]);
+    }
+}
+
 // Decode bounded slabs of output rows, reusing one dense buffer on this stream.
 static void trellis_volta_gemm(ggml_backend_cuda_context & ctx, const tq_matrix & m, const float * x, int64_t xs,
-                               const float * pre, int rows, float * y) {
+                               const float * pre, int cols_block, int rows, float * y) {
     cudaStream_t stream = ctx.stream();
     const int K = m.K, N = m.N;
     ggml_cuda_pool_alloc<half> a(ctx.pool(), size_t(K) * rows);
     const auto count = int64_t(K) * rows;
-    trellis_scale_rows<<<std::min<int64_t>((count + 255) / 256, 65535), 256, 0, stream>>>(x, xs, pre, a.ptr, K, count);
+    if (cols_block) {
+        TRELLIS_CHECK(tq_rht_f16(x, xs, a.ptr, rows, K, cols_block, pre, stream));
+    } else {
+        trellis_scale_rows<<<std::min<int64_t>((count + 255) / 256, 65535), 256, 0, stream>>>(x, xs, pre, a.ptr, K, count);
+    }
 
-    constexpr size_t slab_bytes = 128 * 1024 * 1024;
+    if (trellis_trial("wmma") && rows >= 512 && rows % 16 == 0 && K % 32 == 0) {
+        TRELLIS_CHECK(tq_volta_gemm_fused(&m, a.ptr, rows, y, stream));
+        return;
+    }
+
+    const size_t slab_mib = trellis_trial("slab32") ? 32 : trellis_trial("slab64") ? 64 : trellis_trial("slab256") ? 256 : 128;
+    const size_t slab_bytes = slab_mib * 1024 * 1024;
     const int slab = std::min(N, std::max(16, int(slab_bytes / (sizeof(half) * size_t(K) * 16)) * 16));
     ggml_cuda_pool_alloc<half> w(ctx.pool(), size_t(K) * slab);
+    ggml_cuda_pool_alloc<half> half_out(ctx.pool());
+    const bool fp16 = trellis_trial("acc16"), transposed = trellis_trial("nn");
+    if (fp16) {
+        half_out.alloc(size_t(slab) * rows);
+    }
     const float one = 1.f, zero = 0.f;
+    const half one16 = __float2half(1.f), zero16 = __float2half(0.f);
     for (int n0 = 0; n0 < N; n0 += slab) {
         const int n = std::min(slab, N - n0);
-        TRELLIS_CHECK(tq_decode(&m, TQ_W, n0, n, w.ptr, TQ_F16, K, stream));
-        CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, rows, K,
-                                 &one, w.ptr, CUDA_R_16F, K, a.ptr, CUDA_R_16F, K,
-                                 &zero, y + n0, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (transposed) {
+            TRELLIS_CHECK(tq_decode_transposed_f16(&m, n0, n, w.ptr, stream));
+        } else {
+            TRELLIS_CHECK(tq_decode(&m, TQ_W, n0, n, w.ptr, TQ_F16, K, stream));
+        }
+        const auto trans = transposed ? CUBLAS_OP_N : CUBLAS_OP_T;
+        const int ld_w = transposed ? n : K;
+        if (fp16) {
+            CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), trans, CUBLAS_OP_N, n, rows, K,
+                                     &one16, w.ptr, CUDA_R_16F, ld_w, a.ptr, CUDA_R_16F, K,
+                                     &zero16, half_out.ptr, CUDA_R_16F, n, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            const auto outputs = int64_t(n) * rows;
+            trellis_half_to_float<<<std::min<int64_t>((outputs + 255) / 256, 65535), 256, 0, stream>>>(
+                half_out.ptr, y + n0, n, N, outputs);
+        } else {
+            CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), trans, CUBLAS_OP_N, n, rows, K,
+                                     &one, w.ptr, CUDA_R_16F, ld_w, a.ptr, CUDA_R_16F, K,
+                                     &zero, y + n0, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
     }
 }
 
@@ -254,9 +298,11 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
 #else
     const bool packed = false;
 #endif
-    const bool had128 = packed && o.in_fused();
+    const bool had128 = packed && o.in_fused() && !trellis_trial("no-had-q8-fusion");
+    const bool fuse_half = rows > gemv_rows && o.cols_kind == 1 && !trellis_trial("no-half-hadamard");
+    const bool rotate_f32 = o.cols_kind != 0 && !had128 && !fuse_half;
     ggml_cuda_pool_alloc<float> xbuf(ctx.pool());
-    if (o.pin != nullptr || (o.cols_kind != 0 && !had128) || (rows <= gemv_rows && !packed && pre != nullptr)) {
+    if (o.pin != nullptr || rotate_f32 || (rows <= gemv_rows && !packed && pre != nullptr)) {
         xbuf.alloc(size_t(K) * rows);
     }
     if (o.pin != nullptr) {
@@ -264,7 +310,7 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         x = xbuf.ptr;
         xs = K;
     }
-    if (o.cols_kind != 0 && !had128) {
+    if (rotate_f32) {
         if (o.cols_kind == 1) {
             TRELLIS_CHECK(tq_rht(x, xs, xbuf.ptr, K, rows, K, o.cols_block, pre, nullptr, stream));
         } else {
@@ -304,7 +350,7 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         quantize_row_q8_1_cuda(x, q8.ptr, K, xs, xs * rows, xs * rows, padded, rows, 1, 1, stream);
         TRELLIS_CHECK(tq_gemv_dp4a(&m, q8.ptr, rows, y, stream));
     } else {
-        trellis_volta_gemm(ctx, m, x, xs, pre, rows, y);
+        trellis_volta_gemm(ctx, m, x, xs, pre, fuse_half ? o.cols_block : 0, rows, y);
     }
 
     if (o.rows_kind == 1) {
