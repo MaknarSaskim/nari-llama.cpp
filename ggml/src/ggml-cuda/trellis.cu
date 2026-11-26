@@ -4,6 +4,25 @@
 
 #ifdef GGML_CUDA_TRELLIS
 #include "libtrellis.h"
+#endif
+
+bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc) {
+#ifdef TQ_HAS_GET_ROWS
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * ids = op->src[1];
+    const int32_t * desc = (const int32_t *) op->op_params;
+    return cc == GGML_CUDA_CC_VOLTA && op->src[5] == nullptr && ggml_is_trellis_type(w->type) &&
+           w->ne[0] <= INT32_MAX && w->ne[1] <= INT32_MAX && ids->ne[0] <= 65535 &&
+           ggml_is_contiguous(ids) && ggml_is_contiguous(op) &&
+           (desc[3] == 0 || (desc[3] == 1 && desc[4] == 128));
+#else
+    GGML_UNUSED(op);
+    GGML_UNUSED(cc);
+    return false;
+#endif
+}
+
+#ifdef GGML_CUDA_TRELLIS
 #ifdef TQ_HAS_GEMV_DP4A
 #include "quantize.cuh"
 #endif
@@ -18,6 +37,22 @@
             GGML_ABORT("trellis: %s failed (%d): %s", #call, rc_, tq_last_error());           \
         }                                                                                     \
     } while (0)
+
+void ggml_cuda_op_trellis_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#ifdef TQ_HAS_GET_ROWS
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * ids = dst->src[1];
+    const int32_t * desc = (const int32_t *) dst->op_params;
+    const int bits = w->type - GGML_TYPE_TRL1 + 1;
+    const tq_matrix m = tq_matrix_rows(w->data, bits, w->ne[0], w->ne[1], dst->src[2]->data);
+    TRELLIS_CHECK(tq_get_rows(&m, (const int32_t *) ids->data, ids->ne[0], (const float *) dst->src[3]->data,
+                              (const float *) dst->src[4]->data, desc[3] == 1, (float *) dst->data, ctx.stream()));
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("trellis: this libtrellis build has no row decode");
+#endif
+}
 
 // dst[t][j] = src[t][idx[j]] for j < n, t < rows
 static __global__ void trellis_gather(const float * src, int64_t src_stride, const int32_t * idx, float * dst,
@@ -673,6 +708,12 @@ void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor
 }
 
 #else
+
+void ggml_cuda_op_trellis_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("trellis: this build has no libtrellis");
+}
 
 bool ggml_cuda_trellis_supported(const ggml_tensor * op, int cc) {
     GGML_UNUSED(cc);

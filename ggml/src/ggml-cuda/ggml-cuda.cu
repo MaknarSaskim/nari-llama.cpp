@@ -2834,6 +2834,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TRELLIS:
             ggml_cuda_op_trellis(ctx, dst);
             break;
+        case GGML_OP_TRELLIS_GET_ROWS:
+            ggml_cuda_op_trellis_get_rows(ctx, dst);
+            break;
         case GGML_OP_GLU:
             switch (ggml_get_glu_op(dst)) {
                 case GGML_GLU_OP_REGLU:
@@ -6367,7 +6370,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TRELLIS:
             return ggml_cuda_trellis_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_TRELLIS_GET_ROWS:
-            return false; // trellis fork: the coded embedding stays in host memory (CPU op)
+            return ggml_cuda_trellis_get_rows_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {

@@ -7,6 +7,9 @@ void ggml_cuda_op_trellis(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_trellis_supported(const ggml_tensor * op, int cc = GGML_CUDA_CC_AMPERE);
 
+bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc);
+void ggml_cuda_op_trellis_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 static const int TRELLIS_GROUP_MAX = 8; // tq_gemv_group's members
 
 // An input group: nodes[i], nodes[i + 1], ... are coded linears of the same x at up to 64 columns (attention's q/k/v,

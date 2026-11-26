@@ -203,7 +203,7 @@ static void run_device(ggml_backend_t backend, int bits, int mode, int columns, 
 }
 
 
-static std::vector<float> run_hybrid(ggml_backend_t device, ggml_backend_t cpu, int columns, bool bands) {
+static std::vector<float> run_hybrid(ggml_backend_t device, ggml_backend_t cpu, int columns, bool bands, bool gpu_embedding = false) {
     constexpr int K = 256, N = 128;
     auto * host = ggml_init({1024*1024, nullptr, true});
     auto * weights = ggml_init({1024*1024, nullptr, true});
@@ -215,11 +215,12 @@ static std::vector<float> run_hybrid(ggml_backend_t device, ggml_backend_t cpu, 
             ggml_new_tensor_1d(c, GGML_TYPE_F16, K/16),
             ggml_new_tensor_1d(c, GGML_TYPE_F32, K), ggml_new_tensor_1d(c, GGML_TYPE_F32, N)};
     };
-    auto emb = weight(host, 2), head = weight(weights, 3), head2 = weight(weights, 6);
+    auto emb = weight(gpu_embedding ? weights : host, 2), head = weight(weights, 3), head2 = weight(weights, 6);
     auto * ids = ggml_new_tensor_1d(host, GGML_TYPE_I32, columns);
     auto * gather = ggml_new_tensor_1d(host, GGML_TYPE_I32, 2*N);
     auto * vocab = ggml_new_tensor_1d(weights, GGML_TYPE_I32, 2*N);
-    const int32_t ed[] = {0, 0, 1, 1, 128, 1, 1, N};
+    // A wider Hadamard keeps the unbanded fallback covered on devices that run 128-point embeddings.
+    const int32_t ed[] = {0, 0, 1, 1, gpu_embedding || bands ? 128 : 256, 1, 1, N};
     ggml_tensor * e;
     if (bands) {
         e = ggml_trellis_get_rows_band(ctx, nullptr, emb[0], ids, gather, 0, emb[1], emb[2], emb[3], ed, 8);
@@ -227,9 +228,8 @@ static std::vector<float> run_hybrid(ggml_backend_t device, ggml_backend_t cpu, 
     } else {
         e = ggml_trellis_get_rows(ctx, emb[0], ids, emb[1], emb[2], emb[3], ed, 8);
     }
-    if (device != cpu && ggml_backend_supports_op(device, e)) {
-        std::fprintf(stderr, "%s advertises coded embeddings\n", ggml_backend_name(device));
-        std::exit(1);
+    if (device != cpu) {
+        check(ggml_backend_supports_op(device, e) == gpu_embedding, "unexpected device support for coded embedding");
     }
     const int32_t d[] = {1, 128, 1, 1, 128, 1, 1, N};
     auto * a = ggml_trellis_mul_mat(ctx, head[0], e, head[1], head[2], head[3], nullptr, nullptr, d, 8);
@@ -272,7 +272,7 @@ static std::vector<float> run_hybrid(ggml_backend_t device, ggml_backend_t cpu, 
     ggml_backend_t backends[] = {device, cpu};
     auto * sched = ggml_backend_sched_new(backends, nullptr, device == cpu ? 1 : 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
     check(ggml_backend_sched_alloc_graph(sched, graph), "hybrid graph allocation failed");
-    check(ggml_backend_sched_get_tensor_backend(sched, e) == cpu, "embedding fallback was not assigned to CPU");
+    check(ggml_backend_sched_get_tensor_backend(sched, e) == (gpu_embedding ? device : cpu), "unexpected embedding backend");
     check(ggml_backend_sched_get_tensor_backend(sched, a) == device, "coded head did not offload");
     check(ggml_backend_sched_get_tensor_backend(sched, b) == device, "second coded head did not offload");
     check(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS, "hybrid graph failed");
@@ -347,6 +347,11 @@ int main(int argc, char ** argv) {
     }
     if (volta) {
         for (int columns : {1, 9}) { run_device(device, 2, 9, columns, true); }
+        for (int columns : {1, 7, 35}) {
+            auto expected = run_hybrid(cpu, cpu, columns, false, true);
+            auto actual = run_hybrid(device, cpu, columns, false, true);
+            check_volta(actual, expected, columns);
+        }
     }
     for (bool bands : {false, true}) {
         for (int columns : {1, 7, 35}) {

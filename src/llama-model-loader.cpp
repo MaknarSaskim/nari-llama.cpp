@@ -1218,7 +1218,7 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
     }
     // trellis fork: a coded weight is only ever read by its own ops (no backend runs a plain MUL_MAT or GET_ROWS on
     // it), so its buffer type is the first that runs those: the GPU's where libtrellis runs, else host memory for the
-    // CPU backend's op (a CPU-only run, a layer left on the CPU, the embedding)
+    // CPU backend's op (a CPU-only run or a tensor left on the CPU)
     if (ggml_is_trellis_type(tensor->type)) {
         if (op == GGML_OP_MUL_MAT) {
             op = GGML_OP_TRELLIS;
@@ -1378,6 +1378,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
                 buft_list = buft_list_input;
+                if (tn_tensor == LLM_TENSOR_TOKEN_EMBD &&
+                    (std::strcmp(t_meta->name, "token_embd.weight") == 0 || std::strncmp(t_meta->name, "token_embd.trellis_", 19) == 0)) {
+                    const ggml_tensor * embd = get_tensor_meta("token_embd.weight");
+                    std::vector<int32_t> desc;
+                    if (embd && ggml_is_trellis_type(embd->type) && embd->ne[0] <= INT32_MAX && embd->ne[1] <= INT32_MAX &&
+                        get_arr("trellis.desc.token_embd", desc, false) &&
+                        ggml_trellis_desc_supported(embd->ne[0], embd->ne[1], desc.data(), desc.size()) &&
+                        (desc[3] == 0 || (desc[3] == 1 && desc[4] == 128))) {
+                        buft_list = buft_list_output;
+                    }
+                }
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
                 buft_list = buft_list_output;

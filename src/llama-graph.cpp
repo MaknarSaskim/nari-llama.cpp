@@ -2759,9 +2759,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     // the embeddings placeholders for the 3 paths
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
-    // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
+    // run embedding lookups before the other computations
     {
-        // trellis fork: a trellis-coded embedding decodes its rows (in host memory, on the CPU); one in frequency bands
+        // trellis fork: a trellis-coded embedding decodes only the requested rows; one in frequency bands
         // (tok_embd NULL) decodes each id's row from its band, one op per band writing in place
         const llama_trellis_weight * tw = tok_embd ? model.trellis_weight(tok_embd) : nullptr;
         auto get_rows = [&](ggml_tensor * ids) {

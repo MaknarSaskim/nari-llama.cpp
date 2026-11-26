@@ -98,6 +98,54 @@ cudaError_t launch_decode(const tq_matrix* m, int what, int n0, int n_rows, void
     return cudaGetLastError();
 }
 
+template <int BITS>
+__global__ void decode_rows_k(tq_matrix m, const int32_t* ids, const float* pre, const float* post, int had128,
+                              float* out) {
+    constexpr int WORDS = 8 * BITS;
+    constexpr int CHUNK = 128;
+    const int lane = threadIdx.x % 32;
+    const int base = (blockIdx.x * blockDim.x / 32 + threadIdx.x / 32) * CHUNK;
+    if (base >= m.K) return;
+
+    const int id = ids[blockIdx.y];
+    const bool valid = id >= 0 && id < m.N;
+    const int row = id % 16;
+    const auto* codes = static_cast<const uint32_t*>(m.codes);
+    const auto* scale = static_cast<const __half*>(m.block_scale);
+    float v[4] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int k = base + lane + 32 * i;
+        const int col = k % 16;
+        if (valid && k < m.K) {
+            const auto* tile = codes + (id / 16 * m.tile_stride_n + k / 16 * m.tile_stride_k) * WORDS;
+            const int pos = 8 * (4 * (row % 8) + col % 8 / 2) + 4 * (row / 8) + 2 * (col / 8) + col % 2;
+            const int start = ((pos + 1) * BITS - 16 + 256 * BITS) % (256 * BITS);
+            const int word = start / 32;
+            const uint64_t pair = (uint64_t(__ldg(tile + word)) << 32) | __ldg(tile + (word + 1) % WORDS);
+            const uint32_t st = (pair >> (48 - start % 32)) & 0xffffu;
+            v[i] = static_cast<float>(tq::v_int(st, m.mult)) * __half2float(__ldg(scale + k / 16));
+        }
+    }
+    if (had128) tq::hadamard128(v, lane);
+    const float row_scale = valid ? __ldg(post + id) : 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int k = base + lane + 32 * i;
+        if (k < m.K) {
+            const float value = had128 ? v[i] * 0x1.6a09e6p-4f : v[i];
+            out[static_cast<int64_t>(blockIdx.y) * m.K + k] = value * (__ldg(pre + k) * row_scale);
+        }
+    }
+}
+
+template <int BITS>
+void launch_get_rows(const tq_matrix* m, const int32_t* ids, int rows, const float* pre, const float* post, int had128,
+                     float* out, cudaStream_t stream) {
+    const dim3 grid((static_cast<unsigned>(m->K) + 511) / 512, rows);
+    decode_rows_k<BITS><<<grid, 128, 0, stream>>>(*m, ids, pre, post, had128, out);
+}
+
 // one thread per 16-byte unit (2 k units per tile of 8 k words)
 __global__ void repack_k(const uint4* __restrict__ src, int64_t ssk, int64_t ssn, uint4* __restrict__ dst, int64_t dsk,
                          int64_t dsn, int units, int kt, int64_t total) {
@@ -149,6 +197,25 @@ int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dt
         default: e = launch_decode<6>(m, what, n0, n_rows, out, out_type, ld, s); break;
     }
     return tq::check(e, "tq_decode launch");
+}
+
+int tq_get_rows(const tq_matrix* m, const int32_t* ids, int rows, const float* pre, const float* post,
+                int had128, float* out, void* stream) {
+    if (int e = tq::check_matrix(m, had128 ? 128 : 16, "tq_get_rows")) return e;
+    if (ids == nullptr || rows < 1 || rows > 65535 || m->block_scale == nullptr ||
+        pre == nullptr || post == nullptr || out == nullptr) {
+        return tq::fail(TQ_E_ARG, "tq_get_rows: 1-65535 rows, ids, scales, and output required");
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (m->bits) {
+        case 1: launch_get_rows<1>(m, ids, rows, pre, post, had128, out, s); break;
+        case 2: launch_get_rows<2>(m, ids, rows, pre, post, had128, out, s); break;
+        case 3: launch_get_rows<3>(m, ids, rows, pre, post, had128, out, s); break;
+        case 4: launch_get_rows<4>(m, ids, rows, pre, post, had128, out, s); break;
+        case 5: launch_get_rows<5>(m, ids, rows, pre, post, had128, out, s); break;
+        default: launch_get_rows<6>(m, ids, rows, pre, post, had128, out, s); break;
+    }
+    return tq::check(cudaGetLastError(), "tq_get_rows launch");
 }
 
 int tq_repack(const void* src, int64_t src_stride_k, int64_t src_stride_n, void* dst, int64_t dst_stride_k,

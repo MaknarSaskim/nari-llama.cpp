@@ -69,6 +69,11 @@ tq_matrix tq_matrix_rows(const void* codes, int bits, int K, int N, const void* 
 int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dtype out_type, int64_t ld,
               void* stream);
 
+#define TQ_HAS_GET_ROWS 1
+// Decode the requested output rows as contiguous f32, with optional 128-point input Hadamard.
+int tq_get_rows(const tq_matrix* m, const int32_t* ids, int rows, const float* pre, const float* post,
+                int had128, float* out, void* stream);
+
 // Copy codes between tile layouts (each tile's 16 k int16 unchanged), e.g. exllamav3's to output-tile-major.
 int tq_repack(const void* src, int64_t src_stride_k, int64_t src_stride_n, void* dst, int64_t dst_stride_k,
               int64_t dst_stride_n, int bits, int K, int N, void* stream);
