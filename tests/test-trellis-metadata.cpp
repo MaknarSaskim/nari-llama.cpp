@@ -161,7 +161,7 @@ struct fixture : builder {
 struct mtp_fixture : builder {
     static constexpr int64_t n_embd = 256, n_vocab = 32, n_head = 2, n_head_dim = 128, n_ssm = 16;
 
-    mtp_fixture(bool nextn_embd) {
+    mtp_fixture(bool nextn_embd, bool banded_head = false) {
         gguf_set_val_str(meta, "general.architecture", "qwen35");
         gguf_set_val_u32(meta, "qwen35.context_length", 64);
         gguf_set_val_u32(meta, "qwen35.embedding_length", n_embd);
@@ -186,7 +186,18 @@ struct mtp_fixture : builder {
 
         coded("token_embd", n_embd, n_vocab, GGML_TYPE_COUNT);
         add("output_norm.weight", GGML_TYPE_F32, {n_embd});
-        add("output.weight", GGML_TYPE_F32, {n_embd, n_vocab});
+        if (banded_head) {
+            gguf_set_val_u32(meta, "trellis.lm_head_bands", 2);
+            coded("output.band00", n_embd, n_vocab / 2, GGML_TYPE_COUNT);
+            coded("output.band01", n_embd, n_vocab / 2, GGML_TYPE_COUNT);
+            auto * gather = add("output.vocab_gather", GGML_TYPE_I32, {n_vocab});
+            auto * ids = static_cast<int32_t *>(gather->data);
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                ids[i] = i;
+            }
+        } else {
+            add("output.weight", GGML_TYPE_F32, {n_embd, n_vocab});
+        }
 
         // blk.0: gated delta net (one key and one value head of n_ssm)
         for (const char * name : {"attn_norm", "post_attention_norm"}) {
@@ -296,9 +307,8 @@ int main() {
         check_load("a coded embedding must load without the MTP block", f, nullptr);
     }
     {
-        mtp_fixture f(false);
-        check_load("an MTP block without a plain embedding must be rejected", f,
-                "the MTP block needs a plain token embedding", true);
+        mtp_fixture f(false, true);
+        check_load("an MTP block must load with a shared coded embedding and banded head", f, nullptr, true);
     }
     {
         mtp_fixture f(true);

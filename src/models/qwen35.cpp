@@ -568,7 +568,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (ubatch.token) {
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
 
-        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        tok_embd = build_token_embd_rows(tok_embd_w, inp->tokens);
 
         // a Hadamard-latent table stores rotated rows; restore the primal basis
         if (hdmd) {
@@ -687,10 +687,14 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     cb(cur, "mtp_shared_head_norm", -1);
 
-    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
-    GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    if (layer.nextn.shared_head_head) {
+        cur = build_lora_mm(layer.nextn.shared_head_head, cur, layer.nextn.shared_head_head_s);
+    } else if (!model.trellis.bands.empty()) {
+        cur = build_trellis_bands(cur);
+    } else {
+        GGML_ASSERT(model.output && "QWEN35 MTP: missing LM head");
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

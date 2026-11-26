@@ -2716,6 +2716,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
+ggml_tensor * llm_graph_context::build_token_embd_rows(ggml_tensor * tok_embd, ggml_tensor * ids) const {
+    if (tok_embd == nullptr) {
+        GGML_ASSERT(!model.trellis.embed_bands.empty() && model.trellis.embed_gather != nullptr);
+        ggml_tensor * rows = nullptr;
+        int64_t row0 = 0;
+        for (ggml_tensor * w : model.trellis.embed_bands) {
+            const llama_trellis_weight * bw = model.trellis_weight(w);
+            rows = ggml_trellis_get_rows_band(ctx0, rows, w, ids, model.trellis.embed_gather, row0, bw->s16,
+                                              bw->pre, bw->post, bw->desc.data(), (int) bw->desc.size());
+            row0 += w->ne[1];
+        }
+        return rows;
+    }
+    const llama_trellis_weight * tw = model.trellis_weight(tok_embd);
+    return tw ? ggml_trellis_get_rows(ctx0, tok_embd, ids, tw->s16, tw->pre, tw->post, tw->desc.data(),
+                                      (int) tw->desc.size())
+              : ggml_get_rows(ctx0, tok_embd, ids);
+}
+
 // input embeddings with optional lora
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
@@ -2761,33 +2780,13 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // run embedding lookups before the other computations
     {
-        // trellis fork: a trellis-coded embedding decodes only the requested rows; one in frequency bands
-        // (tok_embd NULL) decodes each id's row from its band, one op per band writing in place
-        const llama_trellis_weight * tw = tok_embd ? model.trellis_weight(tok_embd) : nullptr;
-        auto get_rows = [&](ggml_tensor * ids) {
-            if (tok_embd == nullptr) {
-                GGML_ASSERT(!model.trellis.embed_bands.empty() && model.trellis.embed_gather != nullptr);
-                ggml_tensor * rows = nullptr;
-                int64_t row0 = 0;
-                for (ggml_tensor * w : model.trellis.embed_bands) {
-                    const llama_trellis_weight * bw = model.trellis_weight(w);
-                    rows = ggml_trellis_get_rows_band(ctx0, rows, w, ids, model.trellis.embed_gather, row0, bw->s16,
-                                                      bw->pre, bw->post, bw->desc.data(), (int) bw->desc.size());
-                    row0 += w->ne[1];
-                }
-                return rows;
-            }
-            return tw ? ggml_trellis_get_rows(ctx0, tok_embd, ids, tw->s16, tw->pre, tw->post, tw->desc.data(),
-                                              (int) tw->desc.size())
-                      : ggml_get_rows(ctx0, tok_embd, ids);
-        };
-        embd0 = get_rows(inp->tokens);
+        embd0 = build_token_embd_rows(tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
 
         embd1 = inp->embd;
 
         if (has_mixed) {
-            embd2 = get_rows(inp->mixed_tokens);
+            embd2 = build_token_embd_rows(tok_embd, inp->mixed_tokens);
             ggml_build_forward_order(gf, embd2);
         }
     }

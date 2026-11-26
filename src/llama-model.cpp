@@ -1721,8 +1721,7 @@ static void check_trellis_gathers(const llama_trellis & trellis) {
     check(trellis.embed_gather);
 }
 
-// some paths do not use the trellis ops: the MTP block reads its embedding with a plain get_rows and needs a head
-// matrix, and the Hadamard input transform is applied only on the plain matmul path
+// Hadamard folding applies to plain matmuls. Only Qwen3.5 MTP can reuse coded embeddings and a banded head.
 static void check_trellis_uses(const llama_model & model) {
     if (model.trellis.weights.empty()) {
         return;
@@ -1733,17 +1732,20 @@ static void check_trellis_uses(const llama_model & model) {
                     ggml_get_name(it.first)));
         }
     }
-    const bool plain_embd = model.tok_embd != nullptr && model.trellis_weight(model.tok_embd) == nullptr;
+    const bool mtp_trellis = model.arch == LLM_ARCH_QWEN35;
+    const bool has_embd = (model.tok_embd != nullptr && (mtp_trellis || model.trellis_weight(model.tok_embd) == nullptr))
+                       || (mtp_trellis && !model.trellis.embed_bands.empty());
+    const bool has_head = model.output != nullptr || (mtp_trellis && !model.trellis.bands.empty());
     for (uint32_t il = model.hparams.n_layer(); il < model.hparams.n_layer_all; ++il) {
         const auto & nextn = model.layers[il].nextn;
         if (nextn.eh_proj == nullptr) {
             continue; // MTP block not loaded
         }
-        if (nextn.embed_tokens == nullptr && !plain_embd) {
-            throw std::runtime_error("trellis: the MTP block needs a plain token embedding (nextn.embed_tokens or an uncoded token_embd.weight)");
+        if (nextn.embed_tokens == nullptr && !has_embd) {
+            throw std::runtime_error("trellis: the MTP block needs a compatible token embedding");
         }
-        if (nextn.shared_head_head == nullptr && model.output == nullptr) {
-            throw std::runtime_error("trellis: the MTP block needs an lm_head (nextn.shared_head_head or output.weight), a banded lm_head has none");
+        if (nextn.shared_head_head == nullptr && !has_head) {
+            throw std::runtime_error("trellis: the MTP block needs a compatible lm_head");
         }
     }
 }
