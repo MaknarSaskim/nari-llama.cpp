@@ -6812,6 +6812,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
 static int64_t get_op_batch_size(const ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_GET_ROWS:
+        case GGML_OP_TRELLIS_GET_ROWS:
             return 0;
         case GGML_OP_MUL_MAT:
             return op->ne[1];
