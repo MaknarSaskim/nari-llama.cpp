@@ -21,6 +21,26 @@ static void check_close(float actual, double expected) {
     check(std::isfinite(actual) && std::abs(actual - expected) < 2e-4 * (1 + std::abs(expected)), "trellis numerical mismatch");
 }
 
+template <typename T>
+static void check_volta(const std::vector<float> & actual, const std::vector<T> & expected, int columns) {
+    double sum_ref = 0.0, sum_err = 0.0, max_err = 0.0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        check(std::isfinite(actual[i]), "non-finite Volta result");
+        const double diff = actual[i] - double(expected[i]);
+        sum_ref += double(expected[i]) * expected[i];
+        sum_err += diff * diff;
+        max_err = std::fmax(max_err, std::abs(diff));
+    }
+    // Volta uses q8_1 for up to eight rows and fp16 inputs with fp32 accumulation above that.
+    const double limit = columns <= 8 ? 0.012 : 0.0015;
+    const double rel_l2 = std::sqrt(sum_err / sum_ref);
+    const double max_vs_rms = max_err / std::sqrt(sum_ref / actual.size());
+    if (!(rel_l2 < limit && max_vs_rms < 5 * limit)) {
+        std::fprintf(stderr, "Volta columns=%d: relative L2=%g, maximum error/RMS=%g\n", columns, rel_l2, max_vs_rms);
+        check(false, "Volta numerical mismatch");
+    }
+}
+
 static void run(ggml_backend_t backend, int bits, int mode, int columns) {
     constexpr int K = 256, N = 128;
     auto * ctx = ggml_init({16 * 1024 * 1024, nullptr, false});
@@ -100,7 +120,7 @@ static void run(ggml_backend_t backend, int bits, int mode, int columns) {
 
 
 // Device tests use backend allocations and transfers, never tensor->data for device results.
-static void run_device(ggml_backend_t backend, int bits, int mode, int columns) {
+static void run_device(ggml_backend_t backend, int bits, int mode, int columns, bool volta) {
     const int K = mode == 4 ? 192 : mode == 5 ? 1088 : mode == 6 ? 384 : mode == 8 ? 272 : 256;
     const int N = mode == 4 ? 320 : mode == 5 ? 1088 : mode == 6 ? 640 : mode == 8 ? 304 : 128;
     if (verbose) {
@@ -163,16 +183,20 @@ static void run_device(ggml_backend_t backend, int bits, int mode, int columns) 
     ggml_backend_tensor_get(y, result.data(), 0, result.size()*sizeof(float));
     check(ggml_trellis_dequantize(type, codes.data(), K, N, scales.data(), a.data(), b.data(),
         permute ? ip.data() : nullptr, permute ? op.data() : nullptr, desc, nd, dense.data()), "reference decode failed");
+    std::vector<double> reference(volta ? N * columns : 0);
     for (int c = 0; c < columns; ++c) {
         for (int n = 0; n < N; ++n) {
             double expected = 0;
             for (int k = 0; k < K; ++k) { expected += double(dense[n*K + k])*input[c*(K + 16) + k]; }
-            if (!std::isfinite(result[c*N + n]) || std::abs(result[c*N + n] - expected) >= 2e-4*(1 + std::abs(expected))) {
+            if (volta) {
+                reference[c*N + n] = expected;
+            } else if (!std::isfinite(result[c*N + n]) || std::abs(result[c*N + n] - expected) >= 2e-4*(1 + std::abs(expected))) {
                 std::fprintf(stderr, "TRL%d mode=%d token=%d row=%d got=%g expected=%g\n", bits, mode, c, n, result[c*N + n], expected);
                 check(false, "device numerical mismatch");
             }
         }
     }
+    if (volta) { check_volta(result, reference, columns); }
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
 }
@@ -265,9 +289,12 @@ int main(int argc, char ** argv) {
     auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     check(cpu != nullptr, "CPU backend unavailable");
     ggml_backend_t device = cpu;
+    bool volta = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "-v") {
             verbose = true;
+        } else if (std::string(argv[i]) == "--volta") {
+            volta = true;
         } else if (device == cpu) {
             device = ggml_backend_init_by_name(argv[i], nullptr);
             check(device != nullptr, "requested backend unavailable");
@@ -276,9 +303,10 @@ int main(int argc, char ** argv) {
                 device = cpu;
             }
         } else {
-            check(false, "usage: test-trellis [-v] [backend-name]");
+            check(false, "usage: test-trellis [-v] [--volta] [backend-name]");
         }
     }
+    check(!volta || std::string(ggml_backend_name(device)).find("CUDA") == 0, "--volta requires a CUDA backend");
     const int32_t invalid[] = {1, 3, 1, 0, 0, 1, 1, 128};
     check(!ggml_trellis_desc_supported(256, 128, invalid, 8), "invalid Hadamard block accepted");
     check(!ggml_trellis_desc_supported(256, 128, nullptr, 0), "missing descriptor accepted");
@@ -310,16 +338,21 @@ int main(int argc, char ** argv) {
             for (int columns : {1, 7}) { run(cpu, bits, mode, columns); }
         }
     }
+    const std::vector<int> device_columns = volta ? std::vector<int>{1, 4, 7, 8, 9, 35} : std::vector<int>{1, 7, 35};
     for (int bits = 1; bits <= 6; ++bits) {
         for (int mode = 0; mode < 9; ++mode) {
-            for (int columns : {1, 7, 35}) { run_device(device, bits, mode, columns); }
+            for (int columns : device_columns) { run_device(device, bits, mode, columns, volta); }
         }
     }
     for (bool bands : {false, true}) {
         for (int columns : {1, 7, 35}) {
             auto expected = run_hybrid(cpu, cpu, columns, bands);
             auto actual = run_hybrid(device, cpu, columns, bands);
-            for (size_t i = 0; i < actual.size(); ++i) { check_close(actual[i], expected[i]); }
+            if (volta) {
+                check_volta(actual, expected, columns);
+            } else {
+                for (size_t i = 0; i < actual.size(); ++i) { check_close(actual[i], expected[i]); }
+            }
         }
     }
     if (device != cpu) { ggml_backend_free(device); }
