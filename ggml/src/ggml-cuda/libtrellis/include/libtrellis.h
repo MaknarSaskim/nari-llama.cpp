@@ -86,9 +86,15 @@ int tq_repack(const void* src, int64_t src_stride_k, int64_t src_stride_n, void*
 int tq_gemv_dp4a(const tq_matrix* m, const void* x, int rows, float* out, void* stream);
 
 #define TQ_HAS_GEMV_DP4A_F32 1
-// Each group combines four q8_1 bytes and the folded fp32 scale in one aligned load.
+// Each group holds its four q8_1 bytes each replicated over a word, the folded fp32 scale (times 1/4) and
+// -504 times the byte sum: the GEMV then dots the masked decode products with the bytes directly.
 typedef struct {
-    uint64_t groups[4];
+    struct {
+        uint32_t rep[4];
+        float scale;
+        int32_t bias;
+        uint32_t pad[2];
+    } groups[4];
 } tq_q8_tile;
 // Single f32 row, optionally with a fused 128-point Hadamard before q8_1 quantization. Scratch holds K/16 tiles.
 int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,

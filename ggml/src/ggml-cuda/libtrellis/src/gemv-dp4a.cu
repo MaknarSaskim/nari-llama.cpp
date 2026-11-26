@@ -18,6 +18,13 @@ __device__ __forceinline__ int pack(int a, int b, int c, int d) {
     return __byte_perm(ab, cd, 0x5410);
 }
 
+// unsigned bytes of a times signed bytes of b, plus c
+__device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c) {
+    int d;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
 // The masked bytes hold four times the digits. Scaling by 64 puts the signed grid value in byte 1.
 __device__ __forceinline__ int decode_digit_sum(uint32_t state, uint32_t mult) {
     return static_cast<int>(__dp4a((state * mult) & 0xfcfcfcfcu, 0x40404040u, uint32_t(-126 * 256)));
@@ -64,6 +71,40 @@ __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_dp4a(tq_
             w[2 * a] = __ldg(tile + plan.lo[a]);
             w[2 * a + 1] = __ldg(tile + plan.hi[a]);
         }
+        if constexpr (PREPACKED) {
+            // 4 w = (sum of the masked product bytes) - 504, so dotting the masked products with the replicated
+            // activation bytes and adding the stored -504 sum gives 4 times the q8 dot; the stored scale has the 1/4.
+            uint32_t r[tq::Plan<BITS>::ANCH];
+            tq::anchors<BITS>(w, plan, r);
+            const uint32_t mult = m.mult;
+            const uint32_t p0 = (tq::state<BITS, 0>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p1 = (tq::state<BITS, 1>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p2 = (tq::state<BITS, 2>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p3 = (tq::state<BITS, 3>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p4 = (tq::state<BITS, 4>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p5 = (tq::state<BITS, 5>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p6 = (tq::state<BITS, 6>(r) * mult) & 0xfcfcfcfcu;
+            const uint32_t p7 = (tq::state<BITS, 7>(r) * mult) & 0xfcfcfcfcu;
+#pragma unroll
+            for (int t = 0; t < TOKENS; ++t) {
+                const auto& group = tiles[k * TOKENS + t].groups[q];
+                const uint4 rep = __ldg(reinterpret_cast<const uint4*>(group.rep));
+                const uint2 sb = __ldg(reinterpret_cast<const uint2*>(&group.scale));
+                int lo = static_cast<int>(sb.y), hi = lo;
+                lo = dp4a_us(p0, rep.x, lo);
+                lo = dp4a_us(p1, rep.y, lo);
+                lo = dp4a_us(p2, rep.z, lo);
+                lo = dp4a_us(p3, rep.w, lo);
+                hi = dp4a_us(p4, rep.x, hi);
+                hi = dp4a_us(p5, rep.y, hi);
+                hi = dp4a_us(p6, rep.z, hi);
+                hi = dp4a_us(p7, rep.w, hi);
+                const float s = __uint_as_float(sb.x);
+                low[t] = fmaf(static_cast<float>(lo), s, low[t]);
+                high[t] = fmaf(static_cast<float>(hi), s, high[t]);
+            }
+            continue;
+        }
         int v[8];
         decode_weights<BITS>(w, plan, m.mult, v);
         const int vlo = pack(v[0], v[1], v[2], v[3]);
@@ -77,7 +118,7 @@ __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_dp4a(tq_
                 float s;
                 if constexpr (PREPACKED) {
                     // Activations for the same input tile have fixed offsets across rows.
-                    const uint64_t group = __ldg(tiles[k * TOKENS + t].groups + q);
+                    const uint64_t group = 0;  // unreachable: prepacked tiles take the branch above
                     act = static_cast<int>(group);
                     s = __uint_as_float(group >> 32);
                 } else {
@@ -148,7 +189,12 @@ __global__ void quantize_tiles(const float* x, int64_t stride, const float* pre,
             const int lo = __byte_perm(q0, q1, 0x0040);
             const int hi = __byte_perm(q2, q3, 0x0040);
             const float scale = __half2float(scales[tile]) * __half2float(__float2half(d));
-            out[tile * rows].groups[lane % 4] = (uint64_t(__float_as_uint(scale)) << 32) | __byte_perm(lo, hi, 0x5410);
+            const int act = __byte_perm(lo, hi, 0x5410);
+            auto& group = out[tile * rows].groups[lane % 4];
+            *reinterpret_cast<uint4*>(group.rep) = make_uint4(__byte_perm(act, 0, 0x0000), __byte_perm(act, 0, 0x1111),
+                                                              __byte_perm(act, 0, 0x2222), __byte_perm(act, 0, 0x3333));
+            *reinterpret_cast<uint2*>(&group.scale) =
+                make_uint2(__float_as_uint(scale * 0.25f), uint32_t(-504 * __dp4a(act, 0x01010101, 0)));
         }
     }
 }
