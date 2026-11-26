@@ -40,8 +40,9 @@ __device__ __forceinline__ void decode_weights(const uint32_t (&w)[2 * tq::Plan<
 
 // Each warp decodes a 16x16 tile and keeps two outputs per group of four lanes.
 // The warps cover different input tiles and reduce their partials in shared memory.
+// Limit register use for the larger packed batches so more blocks fit per SM.
 template <int BITS, int TOKENS, bool CONTIGUOUS = false, bool PREPACKED = false>
-__global__ void __launch_bounds__(WARPS * 32) gemv_dp4a(tq_matrix m, const void* activations, int rows, float* out) {
+__global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_dp4a(tq_matrix m, const void* activations, int rows, float* out) {
 #if __CUDA_ARCH__ == 700
     const auto* x = static_cast<const Q8Block*>(activations);
     const auto* tiles = static_cast<const tq_q8_tile*>(activations);
@@ -71,11 +72,12 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_dp4a(tq_matrix m, const void*
         const int word = 4 * (k % 2) + q / 2;
 #pragma unroll
         for (int t = 0; t < TOKENS; ++t) {
-            if (TOKENS == 1 || token + t < rows) {
+            if (PREPACKED || TOKENS == 1 || token + t < rows) {
                 int act;
                 float s;
                 if constexpr (PREPACKED) {
-                    const uint64_t group = __ldg(tiles[k].groups + q);
+                    // Activations for the same input tile have fixed offsets across rows.
+                    const uint64_t group = __ldg(tiles[k * TOKENS + t].groups + q);
                     act = static_cast<int>(group);
                     s = __uint_as_float(group >> 32);
                 } else {
@@ -101,7 +103,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_dp4a(tq_matrix m, const void*
         }
     }
     __syncthreads();
-    if (warp < TOKENS && lane < 16 && (TOKENS == 1 || token + warp < rows)) {
+    if (warp < TOKENS && lane < 16 && (PREPACKED || TOKENS == 1 || token + warp < rows)) {
         float sum = 0;
 #pragma unroll
         for (int w = 0; w < WARPS; ++w) sum += partial[warp][w][lane];
@@ -112,7 +114,10 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_dp4a(tq_matrix m, const void*
 
 // Each warp quantizes one q8_1 block, or four blocks after a 128-point input rotation.
 template <bool HAD128>
-__global__ void quantize_tiles(const float* x, const float* pre, const __half* scales, int K, tq_q8_tile* out) {
+__global__ void quantize_tiles(const float* x, int64_t stride, const float* pre, const __half* scales, int K,
+                               int rows, tq_q8_tile* out) {
+    x += blockIdx.y * stride;
+    out += blockIdx.y;
     constexpr int GROUPS = HAD128 ? 4 : 1;
     const int lane = threadIdx.x % 32;
     const int base = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * (32 * GROUPS);
@@ -143,7 +148,7 @@ __global__ void quantize_tiles(const float* x, const float* pre, const __half* s
             const int lo = __byte_perm(q0, q1, 0x0040);
             const int hi = __byte_perm(q2, q3, 0x0040);
             const float scale = __half2float(scales[tile]) * __half2float(__float2half(d));
-            out[tile].groups[lane % 4] = (uint64_t(__float_as_uint(scale)) << 32) | __byte_perm(lo, hi, 0x5410);
+            out[tile * rows].groups[lane % 4] = (uint64_t(__float_as_uint(scale)) << 32) | __byte_perm(lo, hi, 0x5410);
         }
     }
 }
@@ -215,15 +220,31 @@ __global__ void __launch_bounds__(WARPS * 32) legacy_gemv_dp4a(tq_matrix m, cons
 #endif
 }
 
+template <int BITS, int ROWS>
+void launch_packed(const tq_matrix* m, const void* x, float* out, cudaStream_t stream) {
+    gemv_dp4a<BITS, ROWS, true, true><<<m->N / 16, WARPS * 32, 0, stream>>>(*m, x, ROWS, out);
+}
+
 template <int BITS>
 void launch_dp4a(const tq_matrix* m, const void* x, int rows, float* out, cudaStream_t stream, bool packed = false) {
     const int tiles = m->N / 16;
     if (packed) {
-        gemv_dp4a<BITS, 1, true, true><<<tiles, WARPS * 32, 0, stream>>>(*m, x, 1, out);
+        switch (rows) {
+            case 1: launch_packed<BITS, 1>(m, x, out, stream); break;
+            case 2: launch_packed<BITS, 2>(m, x, out, stream); break;
+            case 3: launch_packed<BITS, 3>(m, x, out, stream); break;
+            case 4: launch_packed<BITS, 4>(m, x, out, stream); break;
+            case 5: launch_packed<BITS, 5>(m, x, out, stream); break;
+            case 6: launch_packed<BITS, 6>(m, x, out, stream); break;
+            case 7: launch_packed<BITS, 7>(m, x, out, stream); break;
+            default: launch_packed<BITS, 8>(m, x, out, stream); break;
+        }
     } else if (rows == 1 && m->tile_stride_k == 1 && m->block_scale != nullptr) {
         gemv_dp4a<BITS, 1, true><<<tiles, WARPS * 32, 0, stream>>>(*m, x, rows, out);
     } else if (rows == 1) {
         gemv_dp4a<BITS, 1><<<tiles, WARPS * 32, 0, stream>>>(*m, x, rows, out);
+    } else if (rows > ROWS && rows <= 8) {
+        legacy_gemv_dp4a<BITS, 8><<<tiles, WARPS * 32, 0, stream>>>(*m, static_cast<const Q8Block*>(x), rows, out);
     } else {
         legacy_gemv_dp4a<BITS, ROWS><<<dim3(tiles, (rows + ROWS - 1) / ROWS), WARPS * 32, 0, stream>>>(
             *m, static_cast<const Q8Block*>(x), rows, out);
@@ -252,20 +273,27 @@ extern "C" int tq_gemv_dp4a(const tq_matrix* m, const void* x, int rows, float* 
     return dispatch_dp4a(m, x, rows, out, static_cast<cudaStream_t>(stream), false);
 }
 
-extern "C" int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,
-                               float* out, void* stream) {
-    if (int e = tq::check_matrix(m, had128 ? 128 : 32, "tq_gemv_dp4a_f32")) return e;
-    if (x == nullptr || scratch == nullptr || out == nullptr || m->block_scale == nullptr || m->tile_stride_k != 1)
-        return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_f32: contiguous input tiles, scales, x, scratch and out required");
-    if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_gemv_dp4a_f32: needs sm_70");
+extern "C" int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_t stride, int rows,
+                                     const float* pre, int had128, tq_q8_tile* scratch, float* out, void* stream) {
+    if (int e = tq::check_matrix(m, had128 ? 128 : 32, "tq_gemv_dp4a_f32_batch")) return e;
+    constexpr int64_t max_f32_elements = INT64_MAX / sizeof(float);
+    if (x == nullptr || scratch == nullptr || out == nullptr || m->block_scale == nullptr || m->tile_stride_k != 1 ||
+        stride < m->K || rows < 1 || rows > 8 || (rows > 1 && stride > (max_f32_elements - m->K) / (rows - 1)))
+        return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_f32_batch: need 1-8 valid rows, contiguous tiles, scales and buffers");
+    if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_gemv_dp4a_f32_batch: needs sm_70");
     constexpr int threads = 128;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* scale = static_cast<const __half*>(m->block_scale);
     if (had128) {
-        quantize_tiles<true><<<(m->K / 128 + 3) / 4, threads, 0, s>>>(x, pre, scale, m->K, scratch);
+        quantize_tiles<true><<<dim3((m->K / 128 + 3) / 4, rows), threads, 0, s>>>(x, stride, pre, scale, m->K, rows, scratch);
     } else {
-        quantize_tiles<false><<<(m->K / 32 + 3) / 4, threads, 0, s>>>(x, pre, scale, m->K, scratch);
+        quantize_tiles<false><<<dim3((m->K / 32 + 3) / 4, rows), threads, 0, s>>>(x, stride, pre, scale, m->K, rows, scratch);
     }
-    if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_f32 quantize launch")) return e;
-    return dispatch_dp4a(m, scratch, 1, out, s, true);
+    if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_f32_batch quantize launch")) return e;
+    return dispatch_dp4a(m, scratch, rows, out, s, true);
+}
+
+extern "C" int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,
+                               float* out, void* stream) {
+    return tq_gemv_dp4a_f32_batch(m, x, m ? m->K : 0, 1, pre, had128, scratch, out, stream);
 }

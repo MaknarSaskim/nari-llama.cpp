@@ -91,6 +91,10 @@ typedef struct {
 // Single f32 row, optionally with a fused 128-point Hadamard before q8_1 quantization. Scratch holds K/16 tiles.
 int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,
                     float* out, void* stream);
+// Up to 8 f32 rows at stride floats. Scratch holds rows * K/16 tiles interleaved by activation row.
+#define TQ_HAS_GEMV_DP4A_F32_BATCH 1
+int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const float* pre,
+                          int had128, tq_q8_tile* scratch, float* out, void* stream);
 
 // ---- fused decode GEMV (1-64 token rows) -------------------------------------------------------------------------
 
