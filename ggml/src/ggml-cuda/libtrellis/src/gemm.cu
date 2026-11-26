@@ -208,6 +208,7 @@ __global__ void __launch_bounds__(256) reduce_k(const Pf a) {
 // D: the decode (0: offset decode, 1: FMA decode, see decode_frag), then the 1528 subtract
 template <int K, int TT, int CK, int CPS, int D>
 __global__ void __launch_bounds__(32 * W5, CPS) pf_k(const Pf a) {
+#if __CUDA_ARCH__ >= 800
     using T5 = Tile5<K, TT, CK, CPS>;
     constexpr int WORDS = T5::WORDS, CODE_W = T5::CODE_W, STAGE = T5::STAGE, S = T5::S;
     constexpr int GT = TT / 8;  // row groups per CTA, all of them in every warp
@@ -350,6 +351,7 @@ __global__ void __launch_bounds__(32 * W5, CPS) pf_k(const Pf a) {
         }
         __syncthreads();
     }
+#endif
 }
 
 // The tilings (all give the same bits): 64 rows x 8 k-tiles per stage, two CTAs per SM; 128 x 8, one; 128 x 4, two (at most 128 registers).

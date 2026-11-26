@@ -112,6 +112,7 @@ __device__ __forceinline__ void finish(const Args& a, const float* red, int o0, 
 // SINGLE: one live row (rows == 1); only its activations are staged
 template <int K, int RM, int D, bool SINGLE>
 __device__ __forceinline__ void gemv_body(const Args& a, int cb, int split) {
+#if __CUDA_ARCH__ >= 800
     constexpr int WORDS = 8 * K, CODE_W = W4 * C4 * WORDS;
     constexpr int STAGE = stage_words<K, RM, SINGLE>(), S = Occ<K, RM, SINGLE>::S;
     constexpr int ACT_W = C4 * (SINGLE ? 8 : 64);  // activation words per row group and chunk in shared memory
@@ -274,6 +275,7 @@ __device__ __forceinline__ void gemv_body(const Args& a, int cb, int split) {
     }
     __syncthreads();
     finish(a, red, o0, nv);
+#endif
 }
 
 template <int K, int RM, int D, bool SINGLE>

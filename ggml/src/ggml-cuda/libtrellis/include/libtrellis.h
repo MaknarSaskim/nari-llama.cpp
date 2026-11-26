@@ -73,6 +73,11 @@ int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dt
 int tq_repack(const void* src, int64_t src_stride_k, int64_t src_stride_n, void* dst, int64_t dst_stride_k,
               int64_t dst_stride_n, int bits, int K, int N, void* stream);
 
+#define TQ_HAS_GEMV_DP4A 1
+// Volta GEMV. x is rotated and quantized in q8_1 blocks: fp16 delta, fp16 sum, 32 signed bytes.
+// Rows are contiguous, with K/32 blocks rounded up per row. out is contiguous f32.
+int tq_gemv_dp4a(const tq_matrix* m, const void* x, int rows, float* out, void* stream);
+
 // ---- fused decode GEMV (1-64 token rows) -------------------------------------------------------------------------
 
 // out[t][n] = post[n] * T_out(y)[n] for t < rows, n < N, where y[t] = W^ x_rot[t], x_rot[t] = T_in(pre * x[t]):
