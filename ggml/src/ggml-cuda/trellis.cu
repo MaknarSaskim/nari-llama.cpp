@@ -376,17 +376,24 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
 #endif
     const bool had128 = side && packed && o.in_fused() && !trellis_trial("no-had-q8-fusion");
     const bool fuse_half = side && rows > gemv_rows && o.cols_kind == 1 && !trellis_trial("no-half-hadamard");
-    const bool rotate_f32 = side && o.cols_kind != 0 && !had128 && !fuse_half;
+#ifdef TQ_HAS_GEMV_DP4A_RHT
+    // a blockwise input side (and its gather) in the quantize launch
+    const bool rht_q8 = side && packed && o.cols_kind == 1 && (o.cols_block == 1024 || o.cols_block == 2048) &&
+                        !trellis_trial("no-rht-q8");
+#else
+    const bool rht_q8 = false;
+#endif
+    const bool rotate_f32 = side && o.cols_kind != 0 && !had128 && !fuse_half && !rht_q8;
 #ifdef TQ_HAS_LINEAR_DP4A
     if (side && rows == 1 && packed && trellis_volta_linear(ctx, o, had128, dst)) {
         return;
     }
 #endif
     ggml_cuda_pool_alloc<float> xbuf(ctx.pool());
-    if ((side && o.pin != nullptr) || rotate_f32 || (rows <= gemv_rows && !packed && pre != nullptr)) {
+    if ((side && o.pin != nullptr && !rht_q8) || rotate_f32 || (rows <= gemv_rows && !packed && pre != nullptr)) {
         xbuf.alloc(size_t(K) * rows);
     }
-    if (side && o.pin != nullptr) {
+    if (side && o.pin != nullptr && !rht_q8) {
         trellis_gather_launch(x, xs, static_cast<const int32_t *>(o.pin->data), xbuf.ptr, K, K, rows, stream);
         x = xbuf.ptr;
         xs = K;
@@ -408,6 +415,13 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         ybuf.alloc(size_t(N) * rows);
         y = ybuf.ptr;
     }
+#ifdef TQ_HAS_GEMV_DP4A_RHT
+    if (rht_q8) {
+        ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(K / 16) * rows);
+        TRELLIS_CHECK(tq_gemv_dp4a_rht_batch(&m, x, xs, rows, o.pin != nullptr ? (const int32_t *) o.pin->data : nullptr,
+                                             pre, o.cols_block, q8.ptr, y, stream));
+    } else
+#endif
 #ifdef TQ_HAS_GEMV_DP4A_F32_BATCH
     if (packed) {
         ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(K / 16) * rows);

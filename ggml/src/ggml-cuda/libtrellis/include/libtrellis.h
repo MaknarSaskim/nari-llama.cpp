@@ -140,6 +140,11 @@ typedef struct {
 } tq_dp4a_member;
 int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows, int had128,
                        tq_q8_tile* scratch, void* stream);
+// tq_gemv_dp4a_f32_batch with a blockwise input side in the quantize launch: x_rot = c * H_B(pre * x[pin]) per
+// block of B = 1024 or 2048 inputs (pin null: no gather).
+#define TQ_HAS_GEMV_DP4A_RHT 1
+int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const int32_t* pin,
+                           const float* pre, int block, tq_q8_tile* scratch, float* out, void* stream);
 // the K split tq_linear_dp4a uses for this shape
 int tq_linear_dp4a_split(int K, int N);
 int tq_linear_dp4a(const tq_linear_args* a, void* stream);

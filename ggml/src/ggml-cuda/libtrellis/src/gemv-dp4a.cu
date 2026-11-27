@@ -2,6 +2,7 @@
 #include "common.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <unordered_map>
 
 namespace {
@@ -377,6 +378,22 @@ __device__ __forceinline__ void lin_out_rht(const tq_linear_args& a, int base, f
     for (int i = 0; i < B / (WARPS * 32); ++i) {
         const int k = threadIdx.x + i * WARPS * 32, n = base + k;
         a.dst[a.pout_inv ? a.pout_inv[n] : n] = tile[k / 32][lane] * a.out_c * a.post[n];
+    }
+}
+
+// one block of B inputs of row blockIdx.y: gather, pre, the rotation and the q8 tiles (rows apart)
+template <int B>
+__global__ void __launch_bounds__(B / 2) rht_quantize(const float* x, int64_t stride, const int32_t* pin,
+                                                      const float* pre, const __half* scales, float c, int rows,
+                                                      tq_q8_tile* out) {
+    __shared__ float tile[B / 32][33];
+    const int base = blockIdx.x * B;
+    tq::rht_row_stages<B, B / 2>(x + blockIdx.y * stride, pin, pre, base, tile);
+    const int lane = threadIdx.x % 32;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int k = threadIdx.x + i * (B / 2);
+        quantize32(tile[k / 32][lane] * c, lane, (base + k - lane) / 16, scales, rows, out + blockIdx.y);
     }
 }
 
@@ -776,4 +793,24 @@ extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const fl
         default: gemv_packed_group<8><<<tiles, WARPS * 32, 0, s>>>(pg); break;
     }
     return tq::check(cudaGetLastError(), "tq_gemv_dp4a_group launch");
+}
+
+extern "C" int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const int32_t* pin,
+                                      const float* pre, int block, tq_q8_tile* scratch, float* out, void* stream) {
+    if (int e = tq::check_matrix(m, 32, "tq_gemv_dp4a_rht_batch")) return e;
+    if (x == nullptr || scratch == nullptr || out == nullptr || m->block_scale == nullptr || m->tile_stride_k != 1 ||
+        rows < 1 || rows > 8 || stride < m->K || (block != 1024 && block != 2048) || m->K % block)
+        return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_rht_batch: 1-8 rows, contiguous tiles, scales, a 1024 or 2048 block");
+    if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_gemv_dp4a_rht_batch: needs sm_70");
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* scales = static_cast<const __half*>(m->block_scale);
+    const float c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));  // as tq_rht
+    const dim3 grid(m->K / block, rows);
+    if (block == 1024) {
+        rht_quantize<1024><<<grid, 512, 0, s>>>(x, stride, pin, pre, scales, c, rows, scratch);
+    } else {
+        rht_quantize<2048><<<grid, 1024, 0, s>>>(x, stride, pin, pre, scales, c, rows, scratch);
+    }
+    if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_rht_batch quantize launch")) return e;
+    return dispatch_dp4a(m, scratch, rows, out, s, true);
 }
