@@ -35,13 +35,23 @@ it costs about 1,150 kernels and about 28 ms.
   does the input side, a split-K product and the output side, using a counter so the last block finishes the work.
   For larger N, handing off work between blocks costs 15–40 µs per launch, so they keep separate launches.
 - **Output side.** The 128-point output rotation runs in the tail of the GEMV.
-- **ggml fusions** (`ggml/src/ggml-cuda/ggml-cuda.cu`, single sequence and single token only).
+- **ggml fusions** (`ggml/src/ggml-cuda/ggml-cuda.cu`, one sequence of 1 to 8 tokens, so MTP draft and verify
+  batches are covered too).
   - `add` + `rms_norm` + `mul` + the quantization of the next group, across several blocks. The normalized tensor has
     no other reader, so it is not written. The residual sum is written by the last block.
   - Gated DeltaNet: the q/k norms with scale, softplus and sigmoid of the gates in one launch, and the gated output
     norm with `silu(z)` in another.
-  - The DeltaNet convolution state update (concat and copy) in one launch.
-- **Prompt processing** (9 rows or more). The weights are decoded to F16 in slabs of up to 128 MiB, and cuBLAS runs
+  - The DeltaNet convolution state update (concat and copy) in one launch. In batches of 2–8 tokens it also keeps the
+    per-token states that MTP needs to roll back rejected drafts.
+  - At four rows, an MTP verify step went from 2,090 to 1,356 kernels and from 46.6 to 44.2 ms. Setting
+    `NARIQ_TRELLIS_TRIAL=no-batch-fusion` restores the unfused path for batches.
+- **Batches of 9 to 64 rows** (`volta_small_k` in `libtrellis/src/decode.cu`). These come from long copied drafts
+  (see the [benchmarks](BENCHMARKS.md#drafts-copied-from-the-context)) and short prompts. One kernel decodes each
+  64-input chunk of a 64-output weight tile once into shared memory, as F16, and multiplies it with all the rows using
+  WMMA 16×16×16 tensor-core fragments and F32 accumulation. The next chunk's codes and inputs are loaded into
+  registers meanwhile. When there are fewer than 320 blocks, K is split up to 8 ways and the parts are added in a fixed
+  order, so results are deterministic. No dense F16 matrix is written and cuBLAS is not called. A 9-row batch went from
+  174 to 62 ms. `NARIQ_TRELLIS_TRIAL=no-small-gemm` restores the old path.- **Prompt processing** (65 rows or more). The weights are decoded to F16 in slabs of up to 128 MiB, and cuBLAS runs
   with F32 accumulation. The input Hadamard is fused into the F16 staging. On this card cuBLAS runs at about
   91 TFLOPS and prompt processing is limited by the 200 W power cap.
 - **Embeddings.** Coded embedding rows are decoded on the GPU, one warp per row.
@@ -50,7 +60,8 @@ it costs about 1,150 kernels and about 28 ms.
 
 ## Correctness
 
-- **Unit tests.** `test-trellis` covers CPU and Volta: TRL1–6, strides, batches of 1 to 9 rows and a 35-row GEMM.
+- **Unit tests.** `test-trellis` covers CPU and Volta: TRL1–6, strides, batches of 1 to 9, 12, 16, 17, 24, 32, 35,
+  48, 63, 64 and 65 rows.
   `test-trellis-metadata` covers the MTP case with a coded embedding and a shared head.
 - **Against the CPU.** The CPU TRELLIS path is upstream's reference. The GPU path was compared with it at the start
   of the work.
@@ -61,6 +72,11 @@ it costs about 1,150 kernels and about 28 ms.
   from a prompt and 16 greedy tokens, `test-trellis-model`). That way speed and quality are measured separately.
   - One exception: an intermediate split-K version changed the order of sums (same tokens, max logit difference
     0.19). That path is no longer used.
+  - The 9–64 row kernel is not bit-identical to the F16 and cuBLAS path it replaces, because it sums in another
+    order. In `test-trellis-model` with micro-batches of 9, 16 and 32, the greedy and evaluated tokens are the same and
+    logits differ by at most 0.12–0.14. The old path already differed from the 1-row results by 0.135–0.137.
+    Perplexity with `-ub 32` is 6.1820 (old path 6.1824), and with `-ub 64` 6.1821. Batches of 1 to 8 rows and of 65
+    or more are unchanged and still bit-identical.
 - **Perplexity**, WikiText-2 raw test, 512-token chunks, 40 chunks, KV q8_0. 3.0 bpw: 6.182. 2.5 bpw: 6.726.
   On the first 2 chunks of the 2.5 bpw file, GPU 6.8519 vs CPU 6.8510.
 - **MTP.** Answers and accepted-draft counts on the two test prompts stay the same across optimizations.
@@ -108,6 +124,9 @@ was 31–35.
 | MTP draft head limited to the first N vocabulary rows | no gain: the output head's permutation spreads token IDs over all row blocks, and prose acceptance drops |
 | MTP draft confidence threshold (`--spec-draft-p-min` 0.5, 0.7, 0.85 with 3–6 drafts) | no gain: best with a threshold was 2% slower on prose than 3 drafts with none |
 | Higher-precision MTP block (Q8_0 or BF16 from `ggml-org/Qwen3.8-27B-GGUF` instead of Q6_K) | Q8_0: code +1.8%, prose −2.6%; BF16 slower on both; acceptance about the same |
+| Flash attention VEC instead of TILE for MTP verify (2–8 rows) | MTP −1.7% code, −2.8% prose, −6.9% on a long prompt; at 32K context one 4-row verify took 20.7 ms of attention instead of 12.3 |
+| Split-KV flash decoding for Volta (64-key segments, log-sum-exp reduction) | more accurate (max error 0.000376 vs 0.003151 for VEC against FP64) but slower at every depth: `tg128` at 32K 22.2 vs 23.8–24.2 |
+| Lookup drafts with a 12-token key (`--spec-ngram-simple-size-n 12`) | best on the copy test, but code with MTP 64 → 57 tokens/s from wrong copies; 24 is the safer default |
 
 Two compiler lessons:
 - With an unsigned 32-bit tile index, `ptxas` recomputed the 64-bit address on every iteration: 34 → 28.8 tokens/s.
@@ -119,4 +138,5 @@ Two compiler lessons:
 - The GEMVs run at 60–65% of the issue limit, at 40 warps per SM. Memory latency stops them. Every lever tried to hide
   it costs more registers or instructions than it saves.
 - Remaining ggml fusions are worth about 1% each.
-- MTP decode is limited by the verify cost and by draft acceptance on prose (about 53%).
+- MTP decode is limited by the verify cost and by draft acceptance on prose (about 53%, against 64% for the IQ3_S
+  file with the same MTP block; see the [comparison](BENCHMARKS.md#comparison-with-an-iq3_s-file)).

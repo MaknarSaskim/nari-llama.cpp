@@ -1,7 +1,8 @@
 # V100 benchmarks
 
 All numbers come from **one** Tesla V100-SXM2-16GB on an SXM2-to-PCIe adapter board (power limit 200 W), driver 580.196.07, CUDA 12.8, an Intel
-i7-9700K host, and the `v100` branch of this fork at its first public commit. Measured on 27 November 2026. The model
+i7-9700K host, and the `v100` branch of this fork. Measured on 27 November 2026, at the first public commit unless a
+section says otherwise. The model
 is `Qwen3.8-27B-NariQ-3.0bpw.gguf` (sha256 `1eaad934aa05579b8eba47ed9b26450392f9875fc2354efe8cfa8b29be8f4419`), fully
 on the GPU.
 
@@ -59,6 +60,54 @@ generates 256 tokens.
 Three draft tokens is the best overall. MTP speed depends mostly on how predictable the text is. Code is very
 predictable. Real chat or reasoning output will usually land closer to the prose numbers, or below.
 
+**After the 2–8 row fusions** (commit `5fbee5d`), with 3 draft tokens: code 65.3–66.7 tokens/s, prose 46.9–48.6.
+Accepted drafts and generated texts are the same as before. In alternating A/B runs the fusions gave about +3% on code
+and +2% on prose. Those runs used `-ub 512`.
+
+## Drafts copied from the context
+
+When the answer repeats text from the prompt (editing a file, quoting, refactoring), drafts can be copied from the
+context with `ngram-simple` and MTP fills in where no copy matches. The two are combined as a list in `--spec-type`:
+
+```sh
+--spec-type ngram-simple,draft-mtp --spec-ngram-simple-size-n 24 --spec-ngram-simple-size-m 48 \
+    --spec-ngram-simple-min-hits 1 --spec-draft-n-max 3
+```
+
+The test asks to return a 149-line Python file with small changes (1,267 prompt tokens, 512 generated tokens), with
+`-ub 512`. Two alternating rounds:
+
+| Configuration | Copy test: tokens/s (accepted) |
+|---|---:|
+| MTP only | 68.7–70.9 (383/384) |
+| Lookup 24→48 + MTP, before the 9–64 row kernel | 78.2–82.7 (472/575) |
+| Lookup 24→48 + MTP, after the 9–64 row kernel (commit `c895d4a`) | 119.9–121.3 (472/575) |
+
+Copied drafts are up to 48 tokens long, so the verify batch has up to 49 rows. Before commit `c895d4a` those batches
+went through F16 staging and cuBLAS, which cost as much as for a full prompt. On the code and prose prompts the lookup
+rarely matches, and the speed stayed within noise of MTP alone (code 65.9–66.6, prose 46.3–48.6).
+
+A shorter key (`--spec-ngram-simple-size-n 12`) copied more on the copy test but slowed the code prompt from 64 to 57
+tokens/s, because wrong copies cost a long verify batch.
+
+## Batches of 9 to 64 rows
+
+Time to process a prompt of T tokens, `llama-bench -p T -n 0`, two alternating rounds, in milliseconds. The IQ3_S
+column is `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` with upstream llama.cpp kernels, for reference.
+
+| T | before `c895d4a` | after | IQ3_S |
+|---:|---:|---:|---:|
+| 8 | 63.0 | 62.5–63.0 | 63.0 |
+| 9 | 174 | 61.8–62.5 | 78 |
+| 12 | 176 | 63.2–63.3 | 79 |
+| 16 | 177–180 | 64.9–65.3 | 80 |
+| 24 | 192–199 | 80.5–81.0 | 95 |
+| 32 | 198–200 | 84.6 | 106–107 |
+| 48 | 256 | 103.9–104.5 | 131–132 |
+| 64 | 264–274 | 129.4–129.5 | 440 |
+
+From 65 rows up nothing changed: `pp512` is 866–868 tokens/s with both builds.
+
 ## Several sequences
 
 ```sh
@@ -73,6 +122,30 @@ predictable. Real chat or reasoning output will usually land closer to the prose
 | 4 | 76.0 | 75.4–80.3 |
 | 8 | 101.3 | 101–105 (two runs) |
 
+## Comparison with an IQ3_S file
+
+The same model as `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` from
+[ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF), run with
+llama.cpp's own CUDA kernels in the same build and with the same settings. Its MTP block is the one grafted into the
+NariQ file above.
+
+| Test | NariQ 3.0 bpw | IQ3_S |
+|---|---:|---:|
+| File size | 9.43 GiB | 11.29 GiB |
+| `tg128`, mean of 2 alternating runs | 34.9 | 32.1 |
+| `pp512` | 864 | 680 |
+| `tg128` after 32,768 tokens of context | 23.9 | 22.9 |
+| WikiText-2 perplexity, 40 × 512, `-ub 256` | 6.182 | **5.935** |
+| MTP, 3 drafts, code (accepted) | 65.3–66.7 (86%) | 64.0–64.6 (86%) |
+| MTP, 3 drafts, prose (accepted) | 46.9–48.6 (53%) | **53.1–53.3** (64%) |
+| Copy test, lookup + MTP | **120–121** | 111 |
+
+The clocks differed between runs: in the `tg128` runs NariQ ran at a lower mean clock (1,215 vs 1,294 MHz) and was
+still faster. IQ3_S has the lower perplexity, and its prose acceptance is higher with the same MTP block. We did not
+find out why: its trunk is closer to the full model, and it is the trunk the MTP block was quantized with. IQ3_S with
+MTP at 32K context also fits on the 16 GB card, but with less headroom. It is the better choice for prose quality and
+prose speed; NariQ is smaller and faster for plain decode, prompts and copying.
+
 ## Starting point
 
 Upstream `b12431-nariv0` on the same card runs the coded products on the CPU, because its CUDA kernels need compute
@@ -80,6 +153,7 @@ capability 8.0. Measured with the 2.5 bpw file and a context of 8,192: `pp512` 7
 
 ## Correctness
 
-See [NOTES.md](NOTES.md#correctness). Every optimization kept the logits bit-identical to a GPU reference build. That
-build was checked against upstream's CPU path: same greedy tokens, logit differences of 0.107 max and 0.012 mean.
+See [NOTES.md](NOTES.md#correctness). Every optimization kept the logits bit-identical to a GPU reference build, except
+the 9–64 row kernel, which sums in a different order (see the notes). That build was checked against upstream's CPU
+path: same greedy tokens, logit differences of 0.107 max and 0.012 mean.
 WikiText-2 perplexity of the 3.0 bpw file: 6.182 (512-token chunks, 40 chunks).

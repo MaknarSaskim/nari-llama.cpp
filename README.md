@@ -7,8 +7,8 @@ Tesla V100.
 Upstream NariQ CUDA kernels need compute capability 8.0 or newer. On a V100 (7.0) the coded matrix products fall back
 to the CPU, which gives about 0.7 tokens/s. This fork adds Volta kernels for them.
 
-On one V100-SXM2-16GB with the 3.0 bpw file, Qwen3.8-27B decodes at **35 tokens/s**, or 47–65 tokens/s with MTP
-speculative decoding. The whole model and a 32K context fit in the 16 GB.
+On one V100-SXM2-16GB with the 3.0 bpw file, Qwen3.8-27B decodes at **35 tokens/s**, or 47–67 tokens/s with MTP
+speculative decoding, and up to 120 tokens/s when the answer copies text from the prompt. The whole model and a 32K context fit in the 16 GB.
 
 > [!IMPORTANT]
 > **This code was written by AI agents, not by a person.** I own this repository and I am not a programmer.
@@ -29,15 +29,18 @@ speculative decoding. The whole model and a 32K context fit in the 16 GB.
   activations.
 - Groups matrices that share an input, so the input is quantized once and one launch covers the group. The MLP
   gate, up and down products run as a chain.
-- Fuses small ggml operations on the single-token decode path: add with `rms_norm` and the following quantization, and the
-  Gated DeltaNet gate and norm operations.
-- Uses F16 staging with cuBLAS for prompt processing (9 rows or more), with the input rotation fused into the staging.
+- Fuses small ggml operations for one sequence of 1 to 8 tokens (decode and MTP batches): add with `rms_norm` and the
+  following quantization, and the Gated DeltaNet gate, norm and state update operations.
+- Uses a tensor-core kernel for batches of 9 to 64 rows (long copied drafts and short prompts), which decodes the
+  weights once per tile and multiplies them with all rows.
+- Uses F16 staging with cuBLAS for prompt processing (65 rows or more), with the input rotation fused into the staging.
 - Decodes coded embedding rows on the GPU.
 - Lets the MTP head share the trunk's coded embedding and output head, so grafting the MTP block adds only 348 MB. The
   upstream NariQ files have no MTP block (see [MTP](#mtp-speculative-decoding)).
 
 Every change keeps the logits bit-identical to an earlier GPU reference build, so speed changes are measured apart
-from quality.
+from quality. The one exception is the 9–64 row kernel, which sums in another order: same tokens and perplexity,
+logits within 0.14 (see the notes).
 
 ## Hardware and software tested
 
@@ -64,7 +67,8 @@ All on the card above, `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`. Details, commands an
 | Decode, `tg128` | 35.2 |
 | Decode after 32K tokens of context, `tg128 @ d32768` | 24.4 |
 | Prompt processing: `pp512` · `pp1024` (`-ub 1024`) · `pp4096` (`-ub 1024`) | 875 · 956 · 923 |
-| MTP, 3 draft tokens, 256-token answers: code prompt · prose prompt | 65 · 47 |
+| MTP, 3 draft tokens, 256-token answers: code prompt · prose prompt | 66 · 48 |
+| MTP with drafts copied from the context, answer that rewrites a 149-line file | 120 |
 | Several sequences (`llama-batched-bench`, pp512 + tg128), total decode for 1 / 2 / 4 / 8 | 33 / 50 / 76 / 101 |
 | Upstream `b12431-nariv0` on the same card (CPU fallback, 2.5 bpw file): `tg128` · `pp512` | 0.67 · 7.5 |
 
@@ -124,6 +128,17 @@ sha256sum Qwen3.8-27B-NariQ-3.0bpw-MTP-shared.gguf
     -ctkd q8_0 -ctvd q8_0 --jinja --port 8080
 ```
 
+When answers often repeat text from the prompt (editing code, quoting documents), add drafts copied from the context.
+MTP drafts whenever no copy matches:
+
+```sh
+    --spec-type ngram-simple,draft-mtp --spec-ngram-simple-size-n 24 --spec-ngram-simple-size-m 48 \
+    --spec-ngram-simple-min-hits 1
+```
+
+On our copy test this went from 70 tokens/s with MTP alone to 120. On the code and prose prompts it stayed within
+noise of MTP alone. See the [benchmarks](docs/v100/BENCHMARKS.md#drafts-copied-from-the-context).
+
 `-np 1` (one request at a time) is needed with MTP at this context size. With the server's default of 4 slots, the
 16 GB card runs out of memory.
 
@@ -137,11 +152,16 @@ the two runs went "all year long" and "all year round". Both kernels are upstrea
 error; TILE was the closer of the two to an FP64 reference. Draft acceptance on our two test prompts was 86% for code and 53%
 for prose.
 
+The IQ3_S file the MTP block comes from has a lower perplexity (5.94 vs 6.18) and accepts more prose drafts with the
+same block (64%), so with MTP it is faster on prose (53 vs 48 tokens/s). NariQ is smaller and faster for plain
+decoding, prompts and copying. The [comparison](docs/v100/BENCHMARKS.md#comparison-with-an-iq3_s-file) has the
+numbers.
+
 ## Known limits
 
-- Tuned for one user: decode with 1 to 8 rows. Prompt processing uses cuBLAS F16 and is limited by the 200 W power
-  cap on this card.
-- Some fusions only apply to a single sequence and single-token decode. MTP batches take the unfused path.
+- Tuned for one user: decode with 1 to 8 rows and batches up to 64. Prompt processing uses cuBLAS F16 and is limited
+  by the 200 W power cap on this card.
+- The ggml fusions apply to one sequence at a time. With several sequences the unfused path runs.
 - The code has debugging switches (`NARIQ_TRELLIS_TRIAL`, `NARIQ_FA_TRIAL`) that select older paths for A/B tests.
   They are off by default.
 - Measured on a single card, so other V100s, drivers or hosts may differ.
