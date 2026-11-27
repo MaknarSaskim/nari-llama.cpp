@@ -14,6 +14,9 @@ static_assert(sizeof(Q8Block) == 36 && alignof(Q8Block) == 4);
 
 constexpr int WARPS = 8;
 constexpr int GROUP_MAX = 8;  // members of a group launch
+#ifndef TQ_DECODE_ONCE
+#define TQ_DECODE_ONCE 2
+#endif
 constexpr int ROWS = 4;
 
 __device__ __forceinline__ int pack(int a, int b, int c, int d) {
@@ -49,11 +52,29 @@ __device__ __forceinline__ void decode_weights(const uint32_t (&w)[2 * tq::Plan<
     v[7] = decode_digit_sum(tq::state<BITS, 7>(r), mult);
 }
 
-// One 16x16 tile at TOKENS prepacked activation rows (tiles: this input tile's rows).
+// One 16x16 tile at TOKENS prepacked activation rows (tiles: this input tile's rows). One row dots the masked decode
+// products with replicated activation bytes (fewer instructions per weight); several rows decode the weights once and
+// dot them with the plain bytes of each row, as the per-row cost then dominates.
 template <int BITS, int TOKENS>
 __device__ __forceinline__ void packed_tile(const uint32_t (&w)[2 * tq::Plan<BITS>::ANCH], const tq::Plan<BITS>& plan,
                                             uint32_t mult, const tq_q8_tile* tiles, int q, float (&low)[TOKENS],
                                             float (&high)[TOKENS]) {
+    if constexpr (TOKENS >= TQ_DECODE_ONCE) {
+        int v[8];
+        decode_weights<BITS>(w, plan, mult, v);
+        const int vlo = pack(v[0], v[1], v[2], v[3]);
+        const int vhi = pack(v[4], v[5], v[6], v[7]);
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            const auto& group = tiles[t].groups[q];
+            const float sa = __ldg(&group.scale);
+            const int act = static_cast<int>(__ldg(&group.act));
+            const float s = 4.f * sa;  // the stored scale carries the replicated path's 1/4
+            low[t] = fmaf(static_cast<float>(__dp4a(vlo, act, 0)), s, low[t]);
+            high[t] = fmaf(static_cast<float>(__dp4a(vhi, act, 0)), s, high[t]);
+        }
+        return;
+    }
     // 4 w = (sum of the masked product bytes) - 504, so dotting the masked products with the replicated
     // activation bytes and adding the stored -504 sum gives 4 times the q8 dot; the stored scale has the 1/4.
     uint32_t r[tq::Plan<BITS>::ANCH];
@@ -266,8 +287,8 @@ __device__ __forceinline__ void quantize32(float value, int lane, int tile0, con
             auto& group = out[tile * rows].groups[lane % 4];
             *reinterpret_cast<uint4*>(group.rep) = make_uint4(__byte_perm(act, 0, 0x0000), __byte_perm(act, 0, 0x1111),
                                                               __byte_perm(act, 0, 0x2222), __byte_perm(act, 0, 0x3333));
-            *reinterpret_cast<uint2*>(&group.scale) =
-                make_uint2(__float_as_uint(scale * 0.25f), uint32_t(-504 * __dp4a(act, 0x01010101, 0)));
+            *reinterpret_cast<uint4*>(&group.scale) =
+                make_uint4(__float_as_uint(scale * 0.25f), uint32_t(-504 * __dp4a(act, 0x01010101, 0)), uint32_t(act), 0);
         }
     }
 }
