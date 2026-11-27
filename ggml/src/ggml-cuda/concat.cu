@@ -238,3 +238,61 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 }
+
+// per channel c: dst[c] = (state[c][0 .. n - 2], x[c]) and state[c] = dst[c][1 .. n - 1], one thread per channel (it
+// reads its cached columns before it writes them)
+static __global__ void concat_state_f32(float * state, const char * x, int64_t x_nb1, float * dst, int n, int channels) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    float v[8];
+    for (int j = 0; j < n - 1; ++j) {
+        v[j] = state[(int64_t) c * (n - 1) + j];
+    }
+    v[n - 1] = *(const float *) (x + c * x_nb1);
+    for (int j = 0; j < n; ++j) {
+        dst[(int64_t) c * n + j] = v[j];
+    }
+    for (int j = 0; j < n - 1; ++j) {
+        state[(int64_t) c * (n - 1) + j] = v[j + 1];
+    }
+}
+
+bool ggml_cuda_concat_state_fusable(const ggml_tensor * concat, const ggml_tensor * view, const ggml_tensor * cache_view,
+                                    const ggml_tensor * cpy) {
+    const ggml_tensor * state = concat->src[0];
+    const ggml_tensor * x     = concat->src[1];
+    if (ggml_get_op_params_i32(concat, 0) != 0 || concat->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) || !ggml_is_contiguous(state)) {
+        return false;
+    }
+    const int64_t n = concat->ne[0], channels = concat->ne[1];
+    if (n < 2 || n > 8 || state->ne[0] != n - 1 || x->ne[0] != 1 || state->ne[1] != channels || x->ne[1] != channels ||
+        concat->ne[2] != 1 || concat->ne[3] != 1 || x->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    // the view: concat's last n - 1 columns; the copy: that view into a contiguous view of the state's own memory
+    if (view->op != GGML_OP_VIEW || view->src[0] != concat || view->ne[0] != n - 1 || view->ne[1] != channels ||
+        view->ne[2] != 1 || view->ne[3] != 1 || view->nb[1] != concat->nb[1] ||
+        (char *) view->data != (char *) concat->data + sizeof(float)) {
+        return false;
+    }
+    if (cpy->op != GGML_OP_CPY || cpy->src[0] != view || cpy->src[1] != cache_view || cache_view->op != GGML_OP_VIEW ||
+        cache_view->type != GGML_TYPE_F32 || !ggml_is_contiguous(cache_view) ||
+        ggml_nelements(cache_view) != (n - 1) * channels || cache_view->data != state->data) {
+        return false;
+    }
+    return true;
+}
+
+void ggml_cuda_op_concat_state(ggml_backend_cuda_context & ctx, ggml_tensor * concat, ggml_tensor * cpy) {
+    GGML_UNUSED(cpy);
+    const ggml_tensor * state = concat->src[0];
+    const ggml_tensor * x     = concat->src[1];
+    const int n = (int) concat->ne[0], channels = (int) concat->ne[1];
+    const int threads = 256;
+    concat_state_f32<<<(channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
+        (float *) state->data, (const char *) x->data, x->nb[1], (float *) concat->data, n, channels);
+    CUDA_CHECK(cudaGetLastError());
+}

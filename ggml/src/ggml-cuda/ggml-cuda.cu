@@ -4410,6 +4410,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    // a convolution state step (delta-net decode): the concat of the cached columns and the new one, and the store of
+    // its last columns back into the cache, in one launch
+    if (node->op == GGML_OP_CONCAT && i + 3 < cgraph->n_nodes && ggml_cuda_concat_state_fusable(node, cgraph->nodes[i + 1],
+            cgraph->nodes[i + 2], cgraph->nodes[i + 3])) {
+        ggml_cuda_op_concat_state(*cuda_ctx, node, cgraph->nodes[i + 3]);
+        return 3;
+    }
 
     // measured for single-token decode of models with coded linears only, so not enabled for other graphs yet
     if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && ggml_nrows(node) == 1 &&
