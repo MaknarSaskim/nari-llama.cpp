@@ -4419,8 +4419,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // trellis fork: an MLP's up/gate, swiglu and down as one chain; consecutive coded linears of one x as an input group
-    if (node->op == GGML_OP_TRELLIS && ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_AMPERE &&
-            cuda_ctx->stream_context().concurrent_events.empty()) {
+    // Volta: decode and draft batches only (the packed dp4a products), prefill keeps its staged F16 GEMMs
+    const int trellis_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (node->op == GGML_OP_TRELLIS && cuda_ctx->stream_context().concurrent_events.empty() &&
+            (trellis_cc >= GGML_CUDA_CC_AMPERE ||
+             (trellis_cc == GGML_CUDA_CC_VOLTA && ggml_nrows(node->src[1]) <= 8 && !ggml_cuda_trellis_trial("no-group")))) {
         if (ggml_cuda_trellis_mlp_chain(cgraph, i) == 4) {
             ggml_cuda_op_trellis_mlp_chain(*cuda_ctx, cgraph->nodes + i);
             return 3;

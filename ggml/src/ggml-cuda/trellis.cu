@@ -225,6 +225,10 @@ static bool trellis_trial(const char * expected) {
     return mode && std::strcmp(mode, expected) == 0;
 }
 
+bool ggml_cuda_trellis_trial(const char * name) {
+    return trellis_trial(name);
+}
+
 static __global__ void trellis_half_to_float(const half * src, float * dst, int n, int ld, int64_t count) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
         dst[(i / n) * ld + i % n] = __half2float(src[i]);
@@ -352,12 +356,14 @@ static bool trellis_volta_linear(ggml_backend_cuda_context & ctx, const trellis_
 }
 #endif
 
-static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o, float * dst) {
+// xin (or null): the input with its gather and input side already applied (K floats per row, no pre left)
+static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o, float * dst, const float * xin = nullptr) {
     cudaStream_t stream = ctx.stream();
     const int K = o.K, N = o.N, rows = o.T;
-    const float * x = static_cast<const float *>(o.x->data);
-    int64_t xs = o.x->nb[1] / sizeof(float);
-    const float * pre = static_cast<const float *>(o.pre->data);
+    const float * x = xin != nullptr ? xin : static_cast<const float *>(o.x->data);
+    int64_t xs = xin != nullptr ? K : o.x->nb[1] / sizeof(float);
+    const float * pre = xin != nullptr ? nullptr : static_cast<const float *>(o.pre->data);
+    const bool side = xin == nullptr;  // the gather and the input side are still to do
     const float * post = static_cast<const float *>(o.post->data);
     const tq_matrix m = o.matrix();
     constexpr int gemv_rows = 8;
@@ -368,19 +374,19 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
 #else
     const bool packed = false;
 #endif
-    const bool had128 = packed && o.in_fused() && !trellis_trial("no-had-q8-fusion");
-    const bool fuse_half = rows > gemv_rows && o.cols_kind == 1 && !trellis_trial("no-half-hadamard");
-    const bool rotate_f32 = o.cols_kind != 0 && !had128 && !fuse_half;
+    const bool had128 = side && packed && o.in_fused() && !trellis_trial("no-had-q8-fusion");
+    const bool fuse_half = side && rows > gemv_rows && o.cols_kind == 1 && !trellis_trial("no-half-hadamard");
+    const bool rotate_f32 = side && o.cols_kind != 0 && !had128 && !fuse_half;
 #ifdef TQ_HAS_LINEAR_DP4A
-    if (rows == 1 && packed && trellis_volta_linear(ctx, o, had128, dst)) {
+    if (side && rows == 1 && packed && trellis_volta_linear(ctx, o, had128, dst)) {
         return;
     }
 #endif
     ggml_cuda_pool_alloc<float> xbuf(ctx.pool());
-    if (o.pin != nullptr || rotate_f32 || (rows <= gemv_rows && !packed && pre != nullptr)) {
+    if ((side && o.pin != nullptr) || rotate_f32 || (rows <= gemv_rows && !packed && pre != nullptr)) {
         xbuf.alloc(size_t(K) * rows);
     }
-    if (o.pin != nullptr) {
+    if (side && o.pin != nullptr) {
         trellis_gather_launch(x, xs, static_cast<const int32_t *>(o.pin->data), xbuf.ptr, K, K, rows, stream);
         x = xbuf.ptr;
         xs = K;
@@ -572,6 +578,12 @@ static bool trellis_groupable(const ggml_tensor * t) {
     return o.pin == nullptr && (o.cols_kind == 0 || o.in_fused()) && o.T <= 64;
 }
 
+// members of one group share how the input is prepared (Volta quantizes them in one launch)
+static bool trellis_same_input_side(const ggml_tensor * a, const ggml_tensor * b) {
+    const trellis_op oa(a), ob(b);
+    return oa.in_fused() == ob.in_fused();
+}
+
 int ggml_cuda_trellis_group_size(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * a = cgraph->nodes[i];
     if (!trellis_groupable(a)) {
@@ -582,6 +594,7 @@ int ggml_cuda_trellis_group_size(const ggml_cgraph * cgraph, int i) {
     while (n < TRELLIS_GROUP_MAX && i + n < cgraph->n_nodes) {
         const ggml_tensor * b = cgraph->nodes[i + n];
         if (!trellis_groupable(b) || b->src[1] != a->src[1] || b->src[0]->ne[0] != a->src[0]->ne[0] ||
+            !trellis_same_input_side(a, b) ||
             outputs + b->src[0]->ne[1] > TRELLIS_GROUP_OUTPUTS) {
             break;
         }
@@ -631,11 +644,27 @@ static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             outs[i] = nodes[i]->data;
         }
     }
-    const size_t wsb = tq_gemv_group_workspace_bytes(n, ms, (int) T);
-    ggml_cuda_pool_alloc<char> wbuf(ctx.pool(), wsb + 256);
-    char * ws = trellis_align256(wbuf.ptr);
-    TRELLIS_CHECK(tq_gemv_group(n, ms, x->data, TQ_F32, xs, (int) T, outs, TQ_F32, strides, pre, post, flags, ws, wsb,
-                                stream));
+    const bool volta = ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA;
+#ifdef TQ_HAS_GEMV_DP4A_GROUP
+    if (volta) {
+        // one quantize and one product launch; the 128-point output sides stay separate (below)
+        tq_dp4a_member mb[TRELLIS_GROUP_MAX];
+        for (int i = 0; i < n; ++i) {
+            const trellis_op o(nodes[i]);
+            mb[i] = {ms[i], pre[i], o.rows_kind == 0 ? (const float *) o.post->data : nullptr, (float *) outs[i]};
+        }
+        ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(n) * T * (ms[0].K / 16));
+        TRELLIS_CHECK(tq_gemv_dp4a_group(n, mb, (const float *) x->data, xs, (int) T, (flags[0] & TQ_HAD128_IN) != 0,
+                                         q8.ptr, stream));
+    } else
+#endif
+    {
+        const size_t wsb = tq_gemv_group_workspace_bytes(n, ms, (int) T);
+        ggml_cuda_pool_alloc<char> wbuf(ctx.pool(), wsb + 256);
+        char * ws = trellis_align256(wbuf.ptr);
+        TRELLIS_CHECK(tq_gemv_group(n, ms, x->data, TQ_F32, xs, (int) T, outs, TQ_F32, strides, pre, post, flags, ws,
+                                    wsb, stream));
+    }
     if (!sides) {
         return;
     }
@@ -647,7 +676,10 @@ static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     int nseg = 0, nmax = 0;
     for (int i = 0; i < n; ++i) {
         const trellis_op o(nodes[i]);
-        if (T == 1 && o.rows_kind == 1 && !o.out_fused() && o.rows_block >= 256 && o.rows_block <= 4096) {
+        if (volta && o.out_fused()) {
+            TRELLIS_CHECK(tq_rht((float *) outs[i], o.N, (float *) outs[i], o.N, (int) T, o.N, 128, nullptr,
+                                 (const float *) o.post->data, stream));
+        } else if (T == 1 && o.rows_kind == 1 && !o.out_fused() && o.rows_block >= 256 && o.rows_block <= 4096) {
             rows[nrows++] = {(float *) outs[i], o.N, (const float *) o.post->data, o.rows_block};
         } else {
             trellis_out(o, (float *) outs[i], (float *) nodes[i]->data, stream, false);
@@ -845,6 +877,12 @@ void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor
         (const float *) glu->src[0]->data, (const float *) glu->src[1]->data, xd.ptr, n, blk, c,
         (const float *) og.post->data, (const float *) ou.post->data, (const float *) od.pre->data);
     CUDA_CHECK(cudaGetLastError());
+#ifdef TQ_HAS_GEMV_DP4A
+    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+        trellis_volta(ctx, od, (float *) down->data, xd.ptr);
+        return;
+    }
+#endif
     trellis_product(ctx, od, xd.ptr, n, nullptr, 0, (float *) down->data);
 }
 

@@ -25,6 +25,8 @@ void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * c
 // down reading it, with up's and gate's output sides and down's input side rht<b> of one b (256-4096), the three
 // intermediate tensors read nowhere else. Returns 4 when they are (0: no chain).
 int ggml_cuda_trellis_mlp_chain(const ggml_cgraph * cgraph, int i);
+// NARIQ_TRELLIS_TRIAL equals name: an experiment switch
+bool ggml_cuda_trellis_trial(const char * name);
 
 // The chain: the group's raw products, then the two output rotations, the swiglu and down's input rotation as one
 // kernel, then down's product. The same bytes as the four nodes one by one; the swiglu node's dst is not written.

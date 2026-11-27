@@ -13,6 +13,7 @@ struct Q8Block {
 static_assert(sizeof(Q8Block) == 36 && alignof(Q8Block) == 4);
 
 constexpr int WARPS = 8;
+constexpr int GROUP_MAX = 8;  // members of a group launch
 constexpr int ROWS = 4;
 
 __device__ __forceinline__ int pack(int a, int b, int c, int d) {
@@ -83,6 +84,86 @@ __device__ __forceinline__ void packed_tile(const uint32_t (&w)[2 * tq::Plan<BIT
         low[t] = fmaf(static_cast<float>(lo), s, low[t]);
         high[t] = fmaf(static_cast<float>(hi), s, high[t]);
     }
+}
+
+// One block's 16 outputs nt of a contiguous matrix at TOKENS prepacked rows: each warp decodes every WARPS-th input
+// tile, and the warps reduce in shared memory. post (or null) scales the outputs.
+template <int BITS, int TOKENS>
+__device__ __forceinline__ void packed_block(const tq_matrix& m, const tq_q8_tile* tiles, int nt, float* out,
+                                             const float* post, float (&partial)[TOKENS][WARPS][16]) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int q = lane % 4, g = lane / 4;
+    const unsigned kt = unsigned(m.K) / 16;
+    const tq::Plan<BITS> plan(lane);
+    const auto* codes = static_cast<const uint32_t*>(m.codes) + nt * m.tile_stride_n * (8 * BITS);
+    float low[TOKENS] = {}, high[TOKENS] = {};
+#pragma unroll 2
+    for (unsigned k = warp; k < kt; k += WARPS) {
+        const uint32_t* tile = codes + int64_t(k) * (8 * BITS);  // 64-bit: the compiler steps the pointer
+        uint32_t w[2 * tq::Plan<BITS>::ANCH];
+#pragma unroll
+        for (int i = 0; i < tq::Plan<BITS>::ANCH; ++i) {
+            w[2 * i] = __ldg(tile + plan.lo[i]);
+            w[2 * i + 1] = __ldg(tile + plan.hi[i]);
+        }
+        packed_tile<BITS, TOKENS>(w, plan, m.mult, tiles + int64_t(k) * TOKENS, q, low, high);
+    }
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        low[t] += __shfl_xor_sync(0xffffffffu, low[t], 1);
+        low[t] += __shfl_xor_sync(0xffffffffu, low[t], 2);
+        high[t] += __shfl_xor_sync(0xffffffffu, high[t], 1);
+        high[t] += __shfl_xor_sync(0xffffffffu, high[t], 2);
+        if (q == 0) {
+            partial[t][warp][g] = low[t];
+            partial[t][warp][g + 8] = high[t];
+        }
+    }
+    __syncthreads();
+    if (warp < TOKENS && lane < 16) {
+        float sum = 0;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) sum += partial[warp][w][lane];
+        const int n = nt * 16 + lane;
+        out[static_cast<int64_t>(warp) * m.N + n] = post != nullptr ? sum * post[n] : sum;
+    }
+}
+
+template <int BITS, int TOKENS>
+__global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_packed(tq_matrix m, const tq_q8_tile* tiles, float* out) {
+#if __CUDA_ARCH__ == 700
+    __shared__ float partial[TOKENS][WARPS][16];
+    packed_block<BITS, TOKENS>(m, tiles, blockIdx.x, out, nullptr, partial);
+#endif
+}
+
+struct PackedGroup {
+    tq_matrix m[GROUP_MAX];
+    const tq_q8_tile* tiles[GROUP_MAX];
+    float* out[GROUP_MAX];
+    const float* post[GROUP_MAX];
+    int tile0[GROUP_MAX + 1];  // each member's first block
+    int n;
+};
+
+// one launch over the output tiles of every member, in member order
+template <int TOKENS>
+__global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_packed_group(const __grid_constant__ PackedGroup g) {
+#if __CUDA_ARCH__ == 700
+    __shared__ float partial[TOKENS][WARPS][16];
+    int i = 0;
+    while (i + 1 < g.n && int(blockIdx.x) >= g.tile0[i + 1]) ++i;
+    const tq_matrix& m = g.m[i];
+    const int nt = blockIdx.x - g.tile0[i];
+    switch (m.bits) {
+        case 1: packed_block<1, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 2: packed_block<2, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 3: packed_block<3, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 4: packed_block<4, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 5: packed_block<5, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        default: packed_block<6, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+    }
+#endif
 }
 
 // Each warp decodes a 16x16 tile and keeps two outputs per group of four lanes.
@@ -193,8 +274,8 @@ __device__ __forceinline__ void quantize32(float value, int lane, int tile0, con
 
 // Each warp quantizes one q8_1 block, or four blocks after a 128-point input rotation.
 template <bool HAD128>
-__global__ void quantize_tiles(const float* x, int64_t stride, const float* pre, const __half* scales, int K,
-                               int rows, tq_q8_tile* out) {
+__device__ __forceinline__ void quantize_body(const float* x, int64_t stride, const float* pre, const __half* scales,
+                                              int K, int rows, tq_q8_tile* out) {
     x += blockIdx.y * stride;
     out += blockIdx.y;
     constexpr int GROUPS = HAD128 ? 4 : 1;
@@ -212,6 +293,25 @@ __global__ void quantize_tiles(const float* x, int64_t stride, const float* pre,
 
 #pragma unroll
     for (int i = 0; i < GROUPS; ++i) quantize32(HAD128 ? v[i] * 0x1.6a09e6p-4f : v[i], lane, base / 16 + 2 * i, scales, rows, out);
+}
+
+template <bool HAD128>
+__global__ void quantize_tiles(const float* x, int64_t stride, const float* pre, const __half* scales, int K,
+                               int rows, tq_q8_tile* out) {
+    quantize_body<HAD128>(x, stride, pre, scales, K, rows, out);
+}
+
+struct QuantGroup {
+    const float* pre[GROUP_MAX];
+    const __half* scales[GROUP_MAX];
+    tq_q8_tile* out[GROUP_MAX];
+};
+
+// blockIdx.z: the member
+template <bool HAD128>
+__global__ void quantize_group(const float* x, int64_t stride, const __grid_constant__ QuantGroup g, int K, int rows) {
+    const int i = blockIdx.z;
+    quantize_body<HAD128>(x, stride, g.pre[i], g.scales[i], K, rows, g.out[i]);
 }
 
 
@@ -490,7 +590,7 @@ __global__ void __launch_bounds__(WARPS * 32) legacy_gemv_dp4a(tq_matrix m, cons
 
 template <int BITS, int ROWS>
 void launch_packed(const tq_matrix* m, const void* x, float* out, cudaStream_t stream) {
-    gemv_dp4a<BITS, ROWS, true, true><<<m->N / 16, WARPS * 32, 0, stream>>>(*m, x, ROWS, out);
+    gemv_packed<BITS, ROWS><<<m->N / 16, WARPS * 32, 0, stream>>>(*m, static_cast<const tq_q8_tile*>(x), out);
 }
 
 template <int BITS>
@@ -608,4 +708,51 @@ extern "C" int tq_linear_dp4a(const tq_linear_args* a, void* stream) {
         default: linear_dp4a<6><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
     }
     return tq::check(cudaGetLastError(), "tq_linear_dp4a launch");
+}
+
+extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows,
+                                  int had128, tq_q8_tile* scratch, void* stream) {
+    if (n < 1 || n > GROUP_MAX || members == nullptr || x == nullptr || scratch == nullptr || rows < 1 || rows > 8)
+        return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_group: 1-8 members and 1-8 rows with buffers required");
+    const int K = members[0].m.K;
+    QuantGroup qg = {};
+    PackedGroup pg = {};
+    pg.n = n;
+    int tiles = 0;
+    for (int i = 0; i < n; ++i) {
+        const tq_matrix& m = members[i].m;
+        if (int e = tq::check_matrix(&m, had128 ? 128 : 32, "tq_gemv_dp4a_group")) return e;
+        if (m.K != K || m.block_scale == nullptr || m.tile_stride_k != 1 || members[i].out == nullptr)
+            return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_group: members need one K, contiguous tiles, scales and outputs");
+        qg.pre[i] = members[i].pre;
+        qg.scales[i] = static_cast<const __half*>(m.block_scale);
+        qg.out[i] = scratch + size_t(i) * rows * (K / 16);
+        pg.m[i] = m;
+        pg.tiles[i] = qg.out[i];
+        pg.out[i] = members[i].out;
+        pg.post[i] = members[i].post;
+        pg.tile0[i] = tiles;
+        tiles += m.N / 16;
+    }
+    pg.tile0[n] = tiles;
+    if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_gemv_dp4a_group: needs sm_70");
+    const auto s = static_cast<cudaStream_t>(stream);
+    constexpr int threads = 128;
+    if (had128) {
+        quantize_group<true><<<dim3((K / 128 + 3) / 4, rows, n), threads, 0, s>>>(x, stride, qg, K, rows);
+    } else {
+        quantize_group<false><<<dim3((K / 32 + 3) / 4, rows, n), threads, 0, s>>>(x, stride, qg, K, rows);
+    }
+    if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_group quantize launch")) return e;
+    switch (rows) {
+        case 1: gemv_packed_group<1><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        case 2: gemv_packed_group<2><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        case 3: gemv_packed_group<3><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        case 4: gemv_packed_group<4><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        case 5: gemv_packed_group<5><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        case 6: gemv_packed_group<6><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        case 7: gemv_packed_group<7><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+        default: gemv_packed_group<8><<<tiles, WARPS * 32, 0, s>>>(pg); break;
+    }
+    return tq::check(cudaGetLastError(), "tq_gemv_dp4a_group launch");
 }

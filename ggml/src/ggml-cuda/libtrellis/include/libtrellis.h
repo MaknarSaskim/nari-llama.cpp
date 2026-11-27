@@ -126,6 +126,18 @@ typedef struct {
     float* y;        // N floats when out_block > 0
     float* part;     // split * N floats when split > 1
 } tq_linear_args;
+// Coded linears of one f32 input on Volta, up to 8, each with its pre and K: one quantize launch for all, one GEMV
+// launch over all their output tiles. out: rows x N per member; post (or null): a per-output scale applied by the
+// GEMV. Scratch holds n * rows * K/16 tiles.
+#define TQ_HAS_GEMV_DP4A_GROUP 1
+typedef struct {
+    tq_matrix m;
+    const float* pre;
+    const float* post;
+    float* out;
+} tq_dp4a_member;
+int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows, int had128,
+                       tq_q8_tile* scratch, void* stream);
 // the K split tq_linear_dp4a uses for this shape
 int tq_linear_dp4a_split(int K, int N);
 int tq_linear_dp4a(const tq_linear_args* a, void* stream);
