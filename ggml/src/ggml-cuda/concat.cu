@@ -296,3 +296,128 @@ void ggml_cuda_op_concat_state(ggml_backend_cuda_context & ctx, ggml_tensor * co
         (float *) state->data, (const char *) x->data, x->nb[1], (float *) concat->data, n, channels);
     CUDA_CHECK(cudaGetLastError());
 }
+
+// A channel owns its entire convolution history and every rollback slot.
+static __global__ void concat_state_rollback_f32(
+        const float * history, const char * x, size_t x_token, size_t x_channel, float * combined,
+        char * cache, size_t slot_stride, int past, int tokens, int slots, int channels) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= channels) {
+        return;
+    }
+    float values[15];
+    for (int j = 0; j < past; ++j) {
+        values[j] = history[(size_t) channel * past + j];
+    }
+    for (int j = 0; j < tokens; ++j) {
+        values[past + j] = *reinterpret_cast<const float *>(x + j * x_token + channel * x_channel);
+    }
+    for (int j = 0; j < past + tokens; ++j) {
+        combined[(size_t) channel * (past + tokens) + j] = values[j];
+    }
+    for (int slot = 0; slot < slots; ++slot) {
+        float * dst = reinterpret_cast<float *>(cache + slot * slot_stride) + (size_t) channel * past;
+        for (int j = 0; j < past; ++j) {
+            dst[j] = values[tokens - slot + j];
+        }
+    }
+}
+
+static bool concat_state_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t a_start = (uintptr_t) a->data;
+    const uintptr_t b_start = (uintptr_t) b->data;
+    return a_start < b_start + ggml_nbytes(b) && b_start < a_start + ggml_nbytes(a);
+}
+
+int ggml_cuda_try_concat_state_rollback(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int start) {
+    const ggml_tensor * concat = graph->nodes[start];
+    const ggml_tensor * history = concat->src[0];
+    const ggml_tensor * x = concat->src[1];
+    const int64_t past = history->ne[0], tokens = x->ne[0], channels = concat->ne[1];
+
+    if (ggml_get_op_params_i32(concat, 0) != 0 || past < 1 || past > 7 || tokens < 2 || tokens > 8 ||
+        concat->type != GGML_TYPE_F32 || history->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        concat->ne[0] != past + tokens || history->ne[1] != channels || x->ne[1] != channels ||
+        ggml_nrows(concat) != channels || ggml_nrows(history) != channels || ggml_nrows(x) != channels ||
+        !ggml_is_contiguous(concat) || !ggml_is_contiguous(history) ||
+        x->nb[0] % sizeof(float) != 0 || x->nb[1] % sizeof(float) != 0) {
+        return 0;
+    }
+
+    // build_conv_state_store writes contiguous windows of CONCAT into reversed slots.
+    // Allow only metadata between index construction and SET_ROWS.
+    int end = start + 1;
+    for (; end < graph->n_nodes && end <= start + 8; ++end) {
+        const ggml_op op = graph->nodes[end]->op;
+        if (op == GGML_OP_SET_ROWS) {
+            break;
+        }
+        if (op != GGML_OP_VIEW && op != GGML_OP_ARANGE && op != GGML_OP_SCALE && op != GGML_OP_CPY) {
+            return 0;
+        }
+    }
+    if (end >= graph->n_nodes || end > start + 8) {
+        return 0;
+    }
+    const ggml_tensor * store = graph->nodes[end];
+    const ggml_tensor * windows = store->src[0];
+    const ggml_tensor * order = store->src[1];
+    const ggml_tensor * slots = store->src[2];
+    const int64_t total_slots = slots->ne[1];
+    const int64_t written = std::min(tokens, total_slots);
+    if (total_slots < 2 || total_slots > 8 || windows->op != GGML_OP_VIEW || windows->src[0] != concat ||
+        windows->ne[0] != past || windows->ne[1] != written || windows->ne[2] != channels || windows->ne[3] != 1 ||
+        windows->nb[0] != sizeof(float) || windows->nb[1] != sizeof(float) || windows->nb[2] != concat->nb[1] ||
+        (const char *) windows->data != (const char *) concat->data + (tokens - written + 1) * sizeof(float) ||
+        slots->type != GGML_TYPE_F32 || slots->ne[0] != past || slots->ne[2] != channels || slots->ne[3] != 1 ||
+        slots->nb[0] != sizeof(float) || slots->nb[2] != past * sizeof(float) ||
+        slots->nb[1] < (size_t) channels * slots->nb[2] || slots->nb[1] % sizeof(float) != 0 ||
+        order->op != GGML_OP_VIEW || order->type != GGML_TYPE_I32 || order->ne[0] != written || ggml_nrows(order) != 1) {
+        return 0;
+    }
+    const ggml_tensor * cast = order->src[0];
+    if (cast->op != GGML_OP_CPY || cast->src[1] != cast || cast->type != GGML_TYPE_I32 ||
+        cast->ne[0] != total_slots || ggml_nrows(cast) != 1 ||
+        (const char *) order->data != (const char *) cast->data + (total_slots - written) * sizeof(int32_t)) {
+        return 0;
+    }
+    const ggml_tensor * scale = cast->src[0];
+    if (scale->op != GGML_OP_SCALE || ggml_get_op_params_f32(scale, 0) != -1.0f ||
+        ggml_get_op_params_f32(scale, 1) != total_slots - 1) {
+        return 0;
+    }
+    const ggml_tensor * arange = scale->src[0];
+    if (arange->op != GGML_OP_ARANGE || arange->ne[0] != total_slots || ggml_nrows(arange) != 1 ||
+        ggml_get_op_params_f32(arange, 0) != 0.0f || ggml_get_op_params_f32(arange, 1) != total_slots ||
+        ggml_get_op_params_f32(arange, 2) != 1.0f) {
+        return 0;
+    }
+
+    int producers = 0;
+    for (int i = start + 1; i < end; ++i) {
+        const ggml_tensor * node = graph->nodes[i];
+        if (node == arange || node == scale || node == cast || node == order) {
+            // ggml_cast lists itself as src[1], so its graph use count includes that edge.
+            const int uses = node == cast ? 2 : 1;
+            if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || (node->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_node_get_use_count(graph, i) != uses) {
+                return 0;
+            }
+            ++producers;
+        } else if (node->op != GGML_OP_VIEW) {
+            return 0;
+        }
+    }
+    if (producers != 4 || !(store->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        concat_state_overlap(concat, x) || concat_state_overlap(concat, history) ||
+        concat_state_overlap(concat, slots) || concat_state_overlap(slots, x) ||
+        (slots->data != history->data && concat_state_overlap(slots, history))) {
+        return 0;
+    }
+    constexpr int threads = 128;
+    concat_state_rollback_f32<<<(channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
+        (const float *) history->data, (const char *) x->data, x->nb[0], x->nb[1], (float *) concat->data,
+        (char *) slots->data, slots->nb[1], past, tokens, written, channels);
+    CUDA_CHECK(cudaGetLastError());
+    return end - start;
+}

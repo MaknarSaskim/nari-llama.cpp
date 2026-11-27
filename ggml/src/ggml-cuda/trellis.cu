@@ -647,7 +647,8 @@ bool ggml_cuda_trellis_norm_group(ggml_backend_cuda_context & ctx, ggml_cgraph *
     norm_q8_set set = {};
     set.n = n;
     const int64_t K = mul->ne[0];
-    if (K > 16384 || K % 128 != 0) {
+    const int64_t rows = ggml_nrows(mul);
+    if (K > 16384 || K % 128 != 0 || rows > CUDA_TRELLIS_NORM_Q8_MAX_ROWS) {
         return false;
     }
     // These two Trellis inputs are read in the same kernel that writes ADD and MUL.
@@ -660,7 +661,7 @@ bool ggml_cuda_trellis_norm_group(ggml_backend_cuda_context & ctx, ggml_cgraph *
         const ggml_tensor * t = cgraph->nodes[i + 3 + j];
         const trellis_op o(t);
         const tq_matrix m = o.matrix();
-        if (o.x != mul || o.T != 1 || !o.in_fused() || m.block_scale == nullptr || m.tile_stride_k != 1 ||
+        if (o.x != mul || o.T != rows || !o.in_fused() || m.block_scale == nullptr || m.tile_stride_k != 1 ||
             o.K != K || overlap(o.pre, add) || overlap(o.pre, mul) ||
             overlap(o.s16, add) || overlap(o.s16, mul)) {
             return false;
@@ -668,9 +669,9 @@ bool ggml_cuda_trellis_norm_group(ggml_backend_cuda_context & ctx, ggml_cgraph *
         set.pre[j] = (const float *) o.pre->data;
         set.scales[j] = (const half *) m.block_scale;
     }
-    ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(n) * (K / 16));
+    ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(n) * rows * (K / 16));
     for (int j = 0; j < n; ++j) {
-        set.out[j] = q8.ptr + size_t(j) * (K / 16);
+        set.out[j] = q8.ptr + size_t(j) * rows * (K / 16);
     }
     // Each member consumes MUL once via its activation input. Preserve any other uses and graph outputs.
     const bool store_dst = !ggml_node_has_n_uses(cgraph, i + 2, n);

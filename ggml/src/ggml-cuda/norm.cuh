@@ -36,6 +36,7 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 
 #ifdef TQ_HAS_GEMV_DP4A_GROUP_Q8
+constexpr int CUDA_TRELLIS_NORM_Q8_MAX_ROWS = 8;
 
 // the coded linears reading a normed row, for ggml_cuda_op_add_rms_norm_q8
 struct norm_q8_set {

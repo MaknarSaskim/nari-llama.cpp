@@ -9,3 +9,5 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_concat_state_fusable(const ggml_tensor * concat, const ggml_tensor * view, const ggml_tensor * cache_view,
                                     const ggml_tensor * cpy);
 void ggml_cuda_op_concat_state(ggml_backend_cuda_context & ctx, ggml_tensor * concat, ggml_tensor * cpy);
+
+int ggml_cuda_try_concat_state_rollback(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int start);

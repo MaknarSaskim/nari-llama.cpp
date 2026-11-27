@@ -4450,20 +4450,33 @@ static int ggml_cuda_try_gdn_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
 
     const ggml_tensor * qk   = norm->src[0];
     const ggml_tensor * beta = sigmoid->src[0];
+    const int tokens = qk->ne[2];
+    auto head_rows = [tokens](const ggml_tensor * t, int width, int heads) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[1] == heads &&
+            t->ne[2] == tokens && t->ne[3] == 1 &&
+            t->nb[0] == sizeof(float) && t->nb[1] == width * sizeof(float) &&
+            (tokens == 1 || (t->nb[2] >= width * heads * sizeof(float) && t->nb[2] % sizeof(float) == 0));
+    };
     if (scale->src[0] != norm || ggml_get_op_params_f32(scale, 1) != 0.0f ||
         ggml_get_unary_op(soft) != GGML_UNARY_OP_SOFTPLUS || soft->src[0] != add || gate->src[0] != soft ||
         ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
-        !ggml_cuda_gdn_f32(qk, 128, 32) || !ggml_cuda_gdn_f32(scale, 128, 32) ||
+        !head_rows(qk, 128, 32) || !head_rows(scale, 128, 32) || !ggml_is_contiguous(scale) ||
         !ggml_cuda_is_aligned(qk, 16) || !ggml_cuda_is_aligned(scale, 16) ||
-        !ggml_cuda_gdn_f32(beta, 1, 48) || !ggml_cuda_gdn_f32(sigmoid, 1, 48)) {
+        !head_rows(beta, 1, 48) || !head_rows(sigmoid, 1, 48) || !ggml_is_contiguous(sigmoid)) {
         return 0;
     }
 
     const ggml_tensor * alpha = add->src[0];
     const ggml_tensor * bias  = add->src[1];
     const ggml_tensor * a     = gate->src[1];
-    for (const ggml_tensor * t : { add, soft, (const ggml_tensor *) gate, alpha, bias, a }) {
-        if (!ggml_cuda_gdn_f32(t, 48, 1)) {
+    if (alpha->type != GGML_TYPE_F32 || alpha->ne[0] != 48 || alpha->ne[1] != tokens ||
+        alpha->ne[2] != 1 || alpha->ne[3] != 1 || alpha->nb[0] != sizeof(float) ||
+        (tokens > 1 && (alpha->nb[1] < 48 * sizeof(float) || alpha->nb[1] % sizeof(float) != 0)) ||
+        !ggml_cuda_gdn_f32(bias, 48, 1) || !ggml_cuda_gdn_f32(a, 48, 1)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { add, soft, (const ggml_tensor *) gate }) {
+        if (!ggml_cuda_gdn_f32(t, 48, tokens)) {
             return 0;
         }
     }
@@ -4478,7 +4491,11 @@ static int ggml_cuda_try_gdn_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
     const ggml_tensor * dsts[]   = { scale, gate, sigmoid };
     for (int j = 0; j < 3; ++j) {
         for (int k = 0; k < 5; ++k) {
-            const bool same_lane = (j == 0) == (k == 0) && dsts[j]->data == inputs[k]->data;
+            const bool same_stride = tokens == 1 ||
+                (k == 0 && qk->nb[2] == scale->nb[2]) ||
+                (k == 1 && alpha->nb[1] == 48 * sizeof(float)) ||
+                (k == 2 && beta->nb[2] == 48 * sizeof(float));
+            const bool same_lane = (j == 0) == (k == 0) && same_stride && dsts[j]->data == inputs[k]->data;
             if (!same_lane && ggml_cuda_gdn_overlap(dsts[j], inputs[k])) {
                 return 0;
             }
@@ -4512,16 +4529,22 @@ static int ggml_cuda_try_gdn_gated_norm(ggml_backend_cuda_context & ctx, ggml_cg
         !ggml_cuda_gdn_f32(w, 128, 1) || !ggml_cuda_is_aligned(w, 16)) {
         return 0;
     }
-    for (const ggml_tensor * t : { x, z, mul, (const ggml_tensor *) dst }) {
-        if (!ggml_cuda_gdn_f32(t, 128, 48) || !ggml_cuda_is_aligned(t, 16)) {
+    const int tokens = x->ne[2];
+    for (const ggml_tensor * t : { x, mul, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != 128 || t->ne[1] != 48 ||
+            t->ne[2] != tokens || t->ne[3] != 1 || !ggml_is_contiguous(t) || !ggml_cuda_is_aligned(t, 16)) {
             return 0;
         }
+    }
+    if (z->type != GGML_TYPE_F32 || !ggml_are_same_shape(z, x) ||
+        z->nb[0] != sizeof(float) || z->nb[1] != 128 * sizeof(float) || !ggml_cuda_is_aligned(z, 16)) {
+        return 0;
     }
     const int outputs[] = { idx[3] };
     if (!ggml_can_fuse_subgraph_ext(graph, idx, 4, ops, outputs, 1) ||
         ggml_cuda_gdn_overlap(dst, w) ||
         (dst->data != x->data && ggml_cuda_gdn_overlap(dst, x)) ||
-        (dst->data != z->data && ggml_cuda_gdn_overlap(dst, z))) {
+        ((dst->data != z->data || !ggml_is_contiguous(z)) && ggml_cuda_gdn_overlap(dst, z))) {
         return 0;
     }
     ggml_cuda_op_gdn_gated_norm(ctx, norm, w, z, dst);
@@ -4536,6 +4559,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_CONCAT && cuda_ctx->stream_context().graph_has_small_batch &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VOLTA &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        const int skip = ggml_cuda_try_concat_state_rollback(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
     // a convolution state step (delta-net decode): the concat of the cached columns and the new one, and the store of
     // its last columns back into the cache, in one launch
     if (node->op == GGML_OP_CONCAT && i + 3 < cgraph->n_nodes && ggml_cuda_concat_state_fusable(node, cgraph->nodes[i + 1],
@@ -4546,7 +4578,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     const int trellis_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     if (node->op == GGML_OP_RMS_NORM && cuda_ctx->graph_has_trellis_op && trellis_cc == GGML_CUDA_CC_VOLTA &&
-        node->ne[0] == 128 && node->ne[2] == 1 && node->ne[3] == 1 &&
+        node->ne[0] == 128 && node->ne[3] == 1 &&
+        (node->ne[2] == 1 || (cuda_ctx->stream_context().graph_has_small_batch && node->ne[2] >= 2 && node->ne[2] <= 8)) &&
         cuda_ctx->stream_context().concurrent_events.empty() && !ggml_cuda_trellis_trial("no-gdn-fusion")) {
         int skip = 0;
         if (node->ne[1] == 32) {
@@ -4559,8 +4592,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // measured for single-token decode of models with coded linears only, so not enabled for other graphs yet
-    if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && ggml_nrows(node) == 1 &&
+    const bool batch_norm = cuda_ctx->stream_context().graph_has_small_batch && trellis_cc == GGML_CUDA_CC_VOLTA &&
+        node->ne[1] >= 2 && node->ne[1] <= 8 && node->ne[2] == 1 && node->ne[3] == 1;
+    if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && (ggml_nrows(node) == 1 || batch_norm) &&
             cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i)) {
         const int next = i + 3;
         if (trellis_cc == GGML_CUDA_CC_VOLTA && next < cgraph->n_nodes &&
@@ -5688,10 +5722,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    static const bool batch_fusion = !ggml_cuda_trellis_trial("no-batch-fusion");
     cuda_ctx->graph_has_trellis_op = false;
+    cuda_ctx->stream_context().graph_has_small_batch = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (cgraph->nodes[i]->op == GGML_OP_TRELLIS) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_TRELLIS) {
             cuda_ctx->graph_has_trellis_op = true;
+        }
+        if (batch_fusion && node->op == GGML_OP_GATED_DELTA_NET) {
+            const ggml_tensor * q = node->src[0];
+            cuda_ctx->stream_context().graph_has_small_batch |= q->ne[2] >= 2 && q->ne[2] <= 8 && q->ne[3] == 1;
+        }
+        if (cuda_ctx->graph_has_trellis_op && (!batch_fusion || cuda_ctx->stream_context().graph_has_small_batch)) {
             break;
         }
     }
@@ -5702,8 +5745,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VOLTA &&
         !ggml_cuda_trellis_trial("no-norm-q8") && !ggml_cuda_trellis_trial("no-group")) {
         GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
-        CUDA_CHECK(cudaMalloc(&cuda_ctx->trellis_norm_q8_count, sizeof(unsigned)));
-        CUDA_CHECK(cudaMemsetAsync(cuda_ctx->trellis_norm_q8_count, 0, sizeof(unsigned), cuda_ctx->stream()));
+        const size_t count_bytes = sizeof(unsigned) * CUDA_TRELLIS_NORM_Q8_MAX_ROWS;
+        CUDA_CHECK(cudaMalloc(&cuda_ctx->trellis_norm_q8_count, count_bytes));
+        CUDA_CHECK(cudaMemsetAsync(cuda_ctx->trellis_norm_q8_count, 0, count_bytes, cuda_ctx->stream()));
     }
 #endif
 

@@ -287,36 +287,38 @@ static __device__ __forceinline__ float gdn_rms_scale(const float4 x, const floa
 
 static __global__ void gdn_prepare_f32(const float4 * qk, float4 * qk_out, float eps, float norm_scale,
                                        const float * alpha, const float * bias, const float * a, float * gate,
-                                       const float * beta, float * beta_out) {
+                                       const float * beta, float * beta_out, int64_t qk_stride,
+                                       int64_t alpha_stride, int64_t beta_stride) {
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
     if (blockIdx.x < 32) {
         const int i = blockIdx.x * 32 + threadIdx.x;
-        const float4 x = qk[i];
+        const float4 x = qk[blockIdx.y * qk_stride + i];
         const float scale = gdn_rms_scale(x, eps);
-        qk_out[i] = make_float4(norm_scale * (scale * x.x), norm_scale * (scale * x.y),
+        qk_out[blockIdx.y * 32 * 32 + i] = make_float4(norm_scale * (scale * x.x), norm_scale * (scale * x.y),
                                 norm_scale * (scale * x.z), norm_scale * (scale * x.w));
     } else {
         const int i = (blockIdx.x - 32) * 32 + threadIdx.x;
         if (i < 48) {
-            const float gate_val = ggml_cuda_op_softplus_single(alpha[i] + bias[i]) * a[i];
-            const float beta_val = ggml_cuda_op_sigmoid_single(beta[i]);
-            gate[i] = gate_val;
-            beta_out[i] = beta_val;
+            const float gate_val = ggml_cuda_op_softplus_single(alpha[blockIdx.y * alpha_stride + i] + bias[i]) * a[i];
+            const float beta_val = ggml_cuda_op_sigmoid_single(beta[blockIdx.y * beta_stride + i]);
+            gate[blockIdx.y * 48 + i] = gate_val;
+            beta_out[blockIdx.y * 48 + i] = beta_val;
         }
     }
 }
 
 static __global__ void gdn_gated_norm_f32(const float4 * input, const float4 * weight,
-                                          const float4 * z, float4 * dst, float eps) {
+                                          const float4 * z, float4 * dst, float eps, int64_t z_stride) {
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
-    const int i = blockIdx.x * 32 + threadIdx.x;
+    const int head_lane = blockIdx.x * 32 + threadIdx.x;
+    const int i = blockIdx.y * 48 * 32 + head_lane;
     const float4 x = input[i];
     const float4 w = weight[threadIdx.x];
-    const float4 g = z[i];
+    const float4 g = z[blockIdx.y * z_stride + head_lane];
     const float scale = gdn_rms_scale(x, eps);
     dst[i] = make_float4(ggml_cuda_op_silu_single(g.x) * ((scale * x.x) * w.x),
                          ggml_cuda_op_silu_single(g.y) * ((scale * x.y) * w.y),
@@ -326,20 +328,23 @@ static __global__ void gdn_gated_norm_f32(const float4 * input, const float4 * w
 
 void ggml_cuda_op_gdn_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, ggml_tensor * scale,
                               const ggml_tensor * add, ggml_tensor * gate, ggml_tensor * sigmoid) {
-    const ggml_cuda_kernel_launch_params params(dim3(34), dim3(32), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params params(dim3(34, scale->ne[2]), dim3(32), 0, ctx.stream());
     ggml_cuda_kernel_launch(gdn_prepare_f32, params, (const float4 *) norm->src[0]->data, (float4 *) scale->data,
                             ggml_get_op_params_f32(norm, 0), ggml_get_op_params_f32(scale, 0),
                             (const float *) add->src[0]->data, (const float *) add->src[1]->data,
                             (const float *) gate->src[1]->data, (float *) gate->data,
-                            (const float *) sigmoid->src[0]->data, (float *) sigmoid->data);
+                            (const float *) sigmoid->src[0]->data, (float *) sigmoid->data,
+                            (int64_t) (norm->src[0]->nb[2] / sizeof(float4)),
+                            (int64_t) (add->src[0]->nb[1] / sizeof(float)),
+                            (int64_t) (sigmoid->src[0]->nb[2] / sizeof(float)));
 }
 
 void ggml_cuda_op_gdn_gated_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * weight,
                                  const ggml_tensor * z, ggml_tensor * dst) {
-    const ggml_cuda_kernel_launch_params params(dim3(48), dim3(32), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params params(dim3(48, dst->ne[2]), dim3(32), 0, ctx.stream());
     ggml_cuda_kernel_launch(gdn_gated_norm_f32, params, (const float4 *) norm->src[0]->data,
                             (const float4 *) weight->data, (const float4 *) z->data, (float4 *) dst->data,
-                            ggml_get_op_params_f32(norm, 0));
+                            ggml_get_op_params_f32(norm, 0), (int64_t) (z->nb[2] / sizeof(float4)));
 }
 
 template <int block_size>
@@ -1020,6 +1025,14 @@ static __global__ void __launch_bounds__(threads) add_rms_norm_q8(
     __shared__ bool write_row;
     const int ncols = fixed_cols ? fixed_cols : cols;
     const int ncols4 = ncols / 4;
+    const int row = blockIdx.y;
+    const int rows = gridDim.y;
+    x += row * ncols4;
+    pre_add += row * ncols4;
+    add_dst += row * ncols4;
+    if (dst) {
+        dst += row * ncols;
+    }
     const int tid = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
@@ -1066,7 +1079,7 @@ static __global__ void __launch_bounds__(threads) add_rms_norm_q8(
     if constexpr (alias) {
         // The last CTA acquires all readers' releases. Each reader's intra-CTA barrier orders its input loads.
         if (tid == 0) {
-            cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(*read_count);
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(read_count[row]);
             const bool last = count.fetch_add(1, cuda::memory_order_acq_rel) == gridDim.x - 1;
             if (last) {
                 // The next launch using this counter is ordered on the same stream.
@@ -1119,16 +1132,16 @@ static __global__ void __launch_bounds__(threads) add_rms_norm_q8(
     }
 
     if (member < set.n) {
-        tq_q8::quantize128(v, base, lane, set.scales[member], 1, set.out[member]);
+        tq_q8::quantize128(v, base, lane, set.scales[member], rows, set.out[member] + row);
     }
 }
 
 template <int threads, int vpt, int fixed_cols = 0>
 static void launch_add_rms_norm_q8(cudaStream_t stream, const float4 * x, const float4 * pre_add, float4 * add_dst,
-                                  const float * mul, float * dst, int cols, float eps, unsigned * read_count,
+                                  const float * mul, float * dst, int cols, int rows, float eps, unsigned * read_count,
                                   const norm_q8_set & set) {
     constexpr int warps = threads / WARP_SIZE;
-    const int grid = (cols / 128 * set.n + warps - 1) / warps;
+    const dim3 grid((cols / 128 * set.n + warps - 1) / warps, rows);
     if (read_count) {
         add_rms_norm_q8<threads, vpt, fixed_cols, true><<<grid, threads, 0, stream>>>(
             x, pre_add, add_dst, mul, dst, cols, eps, read_count, set);
@@ -1151,9 +1164,10 @@ bool ggml_cuda_op_add_rms_norm_q8(ggml_backend_cuda_context & ctx, ggml_tensor *
         }
     }
     const int64_t ncols = x->ne[0];
+    const int rows = ggml_nrows(x);
     // the shapes for which rms_norm_f32_dispatch takes rms_norm_f32<1024, 4, vec>
     const bool vec = ncols % 4 == 0 && ncols / 4 > 1024 && ncols / 4 <= 4096 && ncols % 128 == 0 &&
-                     ggml_nrows(x) == 1 && mul_src->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_src) &&
+                     rows <= CUDA_TRELLIS_NORM_Q8_MAX_ROWS && mul_src->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_src) &&
                      ggml_nelements(mul_src) == ncols && ggml_cuda_is_aligned(x, 16) &&
                      ggml_cuda_is_aligned(mul_src, 16) && ((uintptr_t) pre_add->data % 16) == 0 &&
                      ((uintptr_t) add_tensor->data % 16) == 0 && ((uintptr_t) mul_tensor->data % 16) == 0;
@@ -1173,13 +1187,13 @@ bool ggml_cuda_op_add_rms_norm_q8(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
     if (ncols == 5120) {
         launch_add_rms_norm_q8<512, 2, 5120>(ctx.stream(), x_data, pre_data, add_data, weight, dst,
-                                            ncols, eps, read_count, set);
+                                            ncols, rows, eps, read_count, set);
     } else if (ncols <= 8192) {
         launch_add_rms_norm_q8<512, 2>(ctx.stream(), x_data, pre_data, add_data, weight, dst,
-                                      ncols, eps, read_count, set);
+                                      ncols, rows, eps, read_count, set);
     } else {
         launch_add_rms_norm_q8<512, 4>(ctx.stream(), x_data, pre_data, add_data, weight, dst,
-                                      ncols, eps, read_count, set);
+                                      ncols, rows, eps, read_count, set);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

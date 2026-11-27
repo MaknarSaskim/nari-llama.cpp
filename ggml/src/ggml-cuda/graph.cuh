@@ -213,6 +213,8 @@ struct ggml_cuda_concurrent_event {
 };
 
 struct ggml_cuda_stream_context {
+    // The graph contains a GDN batch of 2-8 tokens from one sequence.
+    bool graph_has_small_batch = false;
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
 
     void reset() {

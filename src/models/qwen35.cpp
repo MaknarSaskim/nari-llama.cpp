@@ -479,13 +479,19 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    // one token: q and k are adjacent heads of equal width in the convolved row, so one norm covers both
+    // Q and K are adjacent heads of equal width, so one norm covers both in each token.
     // TODO: enabled for models with coded linears only until it is measured on others
-    if (!model.trellis.weights.empty() && n_seq_tokens == 1 && n_seqs == 1) {
+    if (!model.trellis.weights.empty() && n_seqs == 1 && n_seq_tokens == 1) {
         ggml_tensor * qk = ggml_view_2d(ctx0, conv_qkv_mix, head_k_dim, 2*num_k_heads, q_conv->nb[1], q_conv->view_offs);
         qk = build_gdn_l2_norm(ctx0, qk, eps_norm);
         q_conv = ggml_view_2d(ctx0, qk, head_k_dim, num_k_heads, qk->nb[1], 0);
         k_conv = ggml_view_2d(ctx0, qk, head_k_dim, num_k_heads, qk->nb[1], num_k_heads*qk->nb[1]);
+    } else if (!model.trellis.weights.empty() && n_seqs == 1 && n_seq_tokens >= 2 && n_seq_tokens <= 8) {
+        ggml_tensor * qk = ggml_view_3d(ctx0, conv_qkv_mix, head_k_dim, 2*num_k_heads, n_seq_tokens,
+                q_conv->nb[1], q_conv->nb[2], q_conv->view_offs);
+        qk = build_gdn_l2_norm(ctx0, qk, eps_norm);
+        q_conv = ggml_view_3d(ctx0, qk, head_k_dim, num_k_heads, n_seq_tokens, qk->nb[1], qk->nb[2], 0);
+        k_conv = ggml_view_3d(ctx0, qk, head_k_dim, num_k_heads, n_seq_tokens, qk->nb[1], qk->nb[2], num_k_heads*qk->nb[1]);
     } else {
         q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
         k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
