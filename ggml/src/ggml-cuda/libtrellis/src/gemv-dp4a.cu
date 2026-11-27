@@ -68,9 +68,10 @@ __device__ __forceinline__ void packed_tile(const uint32_t (&w)[2 * tq::Plan<BIT
 #pragma unroll
         for (int t = 0; t < TOKENS; ++t) {
             const auto& group = tiles[t].groups[q];
-            const float sa = __ldg(&group.scale);
-            const int act = static_cast<int>(__ldg(&group.act));
-            const float s = 4.f * sa;  // the stored scale carries the replicated path's 1/4
+            // scale, bias, bytes and pad in one load
+            const uint4 sa = __ldg(reinterpret_cast<const uint4*>(&group.scale));
+            const int act = static_cast<int>(sa.z);
+            const float s = 4.f * __uint_as_float(sa.x);  // the stored scale carries the replicated path's 1/4
             low[t] = fmaf(static_cast<float>(__dp4a(vlo, act, 0)), s, low[t]);
             high[t] = fmaf(static_cast<float>(__dp4a(vhi, act, 0)), s, high[t]);
         }
