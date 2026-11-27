@@ -250,6 +250,17 @@ static void trellis_volta_gemm(ggml_backend_cuda_context & ctx, const tq_matrix 
         trellis_scale_rows<<<std::min<int64_t>((count + 255) / 256, 65535), 256, 0, stream>>>(x, xs, pre, a.ptr, K, count);
     }
 
+    // 9-64 rows: the weights are decoded once per output tile in the kernel, with no dense matrix in memory
+    if (rows <= 64 && K % 32 == 0 && m.block_scale != nullptr && !trellis_trial("no-small-gemm")) {
+        const int splits = tq_volta_small_splits(K, N, rows);
+        ggml_cuda_pool_alloc<float> partial(ctx.pool());
+        if (splits > 1) {
+            partial.alloc(size_t(splits) * rows * N);
+        }
+        TRELLIS_CHECK(tq_volta_gemm_small(&m, a.ptr, rows, y, partial.ptr, splits, stream));
+        return;
+    }
+
     if (trellis_trial("wmma") && rows >= 512 && rows % 16 == 0 && K % 32 == 0) {
         TRELLIS_CHECK(tq_volta_gemm_fused(&m, a.ptr, rows, y, stream));
         return;

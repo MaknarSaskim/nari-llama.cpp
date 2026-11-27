@@ -35,6 +35,9 @@ static void check_volta(const std::vector<float> & actual, const std::vector<T> 
     const double limit = columns <= 8 ? 0.012 : 0.0015;
     const double rel_l2 = std::sqrt(sum_err / sum_ref);
     const double max_vs_rms = max_err / std::sqrt(sum_ref / actual.size());
+    if (verbose) {
+        std::printf("Volta columns=%d: relative L2=%.4g, maximum error/RMS=%.4g\n", columns, rel_l2, max_vs_rms);
+    }
     if (!(rel_l2 < limit && max_vs_rms < 5 * limit)) {
         std::fprintf(stderr, "Volta columns=%d: relative L2=%g, maximum error/RMS=%g\n", columns, rel_l2, max_vs_rms);
         check(false, "Volta numerical mismatch");
@@ -339,7 +342,7 @@ int main(int argc, char ** argv) {
             for (int columns : {1, 7}) { run(cpu, bits, mode, columns); }
         }
     }
-    const std::vector<int> device_columns = volta ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 35} : std::vector<int>{1, 7, 35};
+    const std::vector<int> device_columns = volta ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 35, 48, 63, 64, 65} : std::vector<int>{1, 7, 35};
     for (int bits = 1; bits <= 6; ++bits) {
         for (int mode = 0; mode < 9; ++mode) {
             for (int columns : device_columns) { run_device(device, bits, mode, columns, volta); }

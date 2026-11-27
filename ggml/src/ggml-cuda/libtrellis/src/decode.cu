@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <mma.h>
 
+#include <algorithm>
 #include <cstdio>
 
 #include "common.cuh"
@@ -196,6 +197,165 @@ __global__ void __launch_bounds__(256) tq_volta_fused_gemm_k(tq_matrix m, const 
 #endif
 }
 
+// ---- Volta small-batch GEMM (9-64 rows) -----------------------------------------------------------------------
+// One CTA: 4 warps (one output tile each) x BT tokens x one split of K. Per chunk of KC k-tiles each warp decodes its
+// weight tiles to fp16 in shared memory (once for all tokens), the CTA stages the tokens' fp16 inputs, and each warp
+// multiplies its tiles with every 16-token fragment (wmma 16x16x16, fp32 accumulation). The next chunk's codes and
+// inputs are loaded into registers before the products. Splits write fp32 partials that volta_small_reduce adds in order.
+template <int BITS, int BT, int KC>
+__global__ void __launch_bounds__(128) volta_small_k(tq_matrix m, const __half* __restrict__ x, float* __restrict__ y,
+                                                      int rows, int chunks_per_split) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda::wmma;
+    constexpr int TPW = 1, BM = 64, BK = 16 * KC, S = BK + 8, F = BT / 16;
+    constexpr int WORDS = 8 * BITS, ANCH = tq::Plan<BITS>::ANCH;
+    constexpr int XV = (BT * BK / 8 + 127) / 128;  // uint4 of x per thread and chunk
+    __shared__ __align__(32) __half w_sh[BM][S];
+    __shared__ __align__(32) __half x_sh[BT][S];
+    __shared__ __align__(32) float stage[4][16 * 16];
+
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int tile0 = (blockIdx.x * 4 + warp) * TPW;  // the warp's first output tile
+    const int ntiles = m.N / 16;
+    const int chunks = m.K / BK;
+    const int c0 = blockIdx.y * chunks_per_split, c1 = min(chunks, c0 + chunks_per_split);
+    const auto* codes = static_cast<const uint32_t*>(m.codes);
+    const auto* scales = static_cast<const __half*>(m.block_scale);
+    const tq::Plan<BITS> plan(lane);
+    fragment<accumulator, 16, 16, 16, float> value[TPW][F];
+#pragma unroll
+    for (int t = 0; t < TPW; ++t)
+#pragma unroll
+        for (int f = 0; f < F; ++f) fill_fragment(value[t][f], 0.f);
+
+    uint32_t words[TPW][KC][2 * ANCH];
+    uint4 xr[XV];
+    auto fetch = [&](int c) {
+#pragma unroll
+        for (int t = 0; t < TPW; ++t) {
+            if (tile0 + t < ntiles) {
+#pragma unroll
+                for (int j = 0; j < KC; ++j) {
+                    const uint32_t* data = codes + (int64_t(tile0 + t) * m.tile_stride_n + int64_t(KC * c + j) * m.tile_stride_k) * WORDS;
+#pragma unroll
+                    for (int a = 0; a < ANCH; ++a) {
+                        words[t][j][2 * a] = __ldg(data + plan.lo[a]);
+                        words[t][j][2 * a + 1] = __ldg(data + plan.hi[a]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < XV; ++v) {
+            const int i = threadIdx.x + 128 * v;
+            const int token = i / (BK / 8), k = 8 * (i % (BK / 8));
+            xr[v] = make_uint4(0, 0, 0, 0);
+            if (i < BT * BK / 8 && token < rows) {
+                xr[v] = *reinterpret_cast<const uint4*>(x + int64_t(token) * m.K + c * BK + k);
+            }
+        }
+    };
+    if (c0 < c1) fetch(c0);
+    for (int c = c0; c < c1; ++c) {
+#pragma unroll
+        for (int t = 0; t < TPW; ++t) {
+            if (tile0 + t < ntiles) {
+#pragma unroll
+                for (int j = 0; j < KC; ++j) {
+                    // 4 v + 1528 as fp16 pairs, less 1528 (exact: 4 v), times s / 4 (exact): v s rounded once
+                    uint32_t a[4];
+                    tq::decode_raw<BITS>(words[t][j], plan, m.mult, a);
+                    const __half2 s4 = __half2half2(__hmul(scales[KC * c + j], __float2half(0.25f)));
+                    const __half2 bias = __half2half2(__float2half(1528.f));
+                    const int r = 16 * (warp * TPW + t) + (lane >> 2), col = 16 * j + 2 * (lane & 3);
+                    *reinterpret_cast<__half2*>(&w_sh[r][col]) = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&a[0]), bias), s4);
+                    *reinterpret_cast<__half2*>(&w_sh[r + 8][col]) = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&a[1]), bias), s4);
+                    *reinterpret_cast<__half2*>(&w_sh[r][col + 8]) = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&a[2]), bias), s4);
+                    *reinterpret_cast<__half2*>(&w_sh[r + 8][col + 8]) = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&a[3]), bias), s4);
+                }
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < XV; ++v) {
+            const int i = threadIdx.x + 128 * v;
+            if (i < BT * BK / 8) *reinterpret_cast<uint4*>(&x_sh[i / (BK / 8)][8 * (i % (BK / 8))]) = xr[v];
+        }
+        __syncthreads();
+        if (c + 1 < c1) fetch(c + 1);
+#pragma unroll
+        for (int k = 0; k < BK; k += 16) {
+            fragment<matrix_b, 16, 16, 16, __half, col_major> b[F];
+#pragma unroll
+            for (int f = 0; f < F; ++f) load_matrix_sync(b[f], &x_sh[16 * f][k], S);
+#pragma unroll
+            for (int t = 0; t < TPW; ++t) {
+                fragment<matrix_a, 16, 16, 16, __half, row_major> w;
+                load_matrix_sync(w, &w_sh[16 * (warp * TPW + t)][k], S);
+#pragma unroll
+                for (int f = 0; f < F; ++f) mma_sync(value[t][f], w, b[f], value[t][f]);
+            }
+        }
+        __syncthreads();
+    }
+    float* out = y + int64_t(blockIdx.y) * rows * m.N;
+#pragma unroll
+    for (int t = 0; t < TPW; ++t) {
+        if (tile0 + t >= ntiles) continue;
+#pragma unroll
+        for (int f = 0; f < F; ++f) {
+            const int token = 16 * f;
+            if (token + 16 <= rows) {
+                store_matrix_sync(out + int64_t(token) * m.N + 16 * (tile0 + t), value[t][f], m.N, mem_col_major);
+            } else if (token < rows) {
+                store_matrix_sync(stage[warp], value[t][f], 16, mem_col_major);
+                __syncwarp();
+                for (int i = lane; i < 16 * (rows - token); i += 32) {
+                    out[int64_t(token + i / 16) * m.N + 16 * (tile0 + t) + i % 16] = stage[warp][i];
+                }
+                __syncwarp();
+            }
+        }
+    }
+#endif
+}
+
+__global__ void volta_small_reduce(const float* __restrict__ partial, float* __restrict__ y, int64_t count, int splits) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        float sum = partial[i];
+        for (int s = 1; s < splits; ++s) sum += partial[s * count + i];
+        y[i] = sum;
+    }
+}
+
+// splits of K for a shape: enough CTAs to fill the SMs, each split at least 16 chunks of 32 inputs
+int volta_small_splits(int K, int N, int rows) {
+    (void)rows;
+    const int blocks = (N + 63) / 64, chunks = K / 32;
+    int splits = 1;
+    while (splits < 8 && blocks * splits < 320 && chunks / (splits * 2) >= 16) splits *= 2;
+    return splits;
+}
+
+template <int BITS, int BT, int KC>
+void launch_volta_small(const tq_matrix* m, const __half* x, int rows, float* y, int splits, cudaStream_t s) {
+    const int chunks = m->K / (16 * KC), per = (chunks + splits - 1) / splits;
+    volta_small_k<BITS, BT, KC><<<dim3((m->N + 63) / 64, splits), 128, 0, s>>>(*m, x, y, rows, per);
+}
+
+template <int BITS, int BT>
+void launch_volta_small_bt(const tq_matrix* m, const __half* x, int rows, float* y, int splits, cudaStream_t s) {
+    if (m->K % 64 == 0) launch_volta_small<BITS, BT, 4>(m, x, rows, y, splits, s);
+    else launch_volta_small<BITS, BT, 2>(m, x, rows, y, splits, s);
+}
+
+template <int BITS>
+void launch_volta_small_bits(const tq_matrix* m, const __half* x, int rows, float* y, int splits, cudaStream_t s) {
+    if (rows <= 16) launch_volta_small_bt<BITS, 16>(m, x, rows, y, splits, s);
+    else if (rows <= 32) launch_volta_small_bt<BITS, 32>(m, x, rows, y, splits, s);
+    else if (rows <= 48) launch_volta_small_bt<BITS, 48>(m, x, rows, y, splits, s);
+    else launch_volta_small_bt<BITS, 64>(m, x, rows, y, splits, s);
+}
+
 template <int BITS>
 __global__ void decode_rows_k(tq_matrix m, const int32_t* ids, const float* pre, const float* post, int had128,
                               float* out) {
@@ -338,6 +498,33 @@ int tq_volta_gemm_fused(const tq_matrix* m, const void* half_rows, int rows, flo
     }
 #undef TQ_FUSED_CASE
     return tq::check(cudaGetLastError(), "tq_volta_gemm_fused");
+}
+
+int tq_volta_small_splits(int K, int N, int rows) { return volta_small_splits(K, N, rows); }
+
+int tq_volta_gemm_small(const tq_matrix* m, const void* half_rows, int rows, float* out, float* partial, int splits,
+                        void* stream) {
+    if (int e = tq::check_matrix(m, 32, "tq_volta_gemm_small")) return e;
+    if (rows < 1 || rows > 64 || !half_rows || !out || !m->block_scale || splits < 1 || (splits > 1 && !partial) ||
+        reinterpret_cast<uintptr_t>(half_rows) % 16 || m->K % 8) {
+        return tq::fail(TQ_E_ARG, "tq_volta_gemm_small: 1-64 rows, fp16 inputs, scales and a partial buffer for splits");
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* x = static_cast<const __half*>(half_rows);
+    float* y = splits > 1 ? partial : out;
+    switch (m->bits) {
+        case 1: launch_volta_small_bits<1>(m, x, rows, y, splits, s); break;
+        case 2: launch_volta_small_bits<2>(m, x, rows, y, splits, s); break;
+        case 3: launch_volta_small_bits<3>(m, x, rows, y, splits, s); break;
+        case 4: launch_volta_small_bits<4>(m, x, rows, y, splits, s); break;
+        case 5: launch_volta_small_bits<5>(m, x, rows, y, splits, s); break;
+        default: launch_volta_small_bits<6>(m, x, rows, y, splits, s); break;
+    }
+    if (splits > 1) {
+        const int64_t count = int64_t(rows) * m->N;
+        volta_small_reduce<<<(unsigned)std::min<int64_t>((count + 255) / 256, 65535), 256, 0, s>>>(partial, out, count, splits);
+    }
+    return tq::check(cudaGetLastError(), "tq_volta_gemm_small");
 }
 
 int tq_get_rows(const tq_matrix* m, const int32_t* ids, int rows, const float* pre, const float* post,

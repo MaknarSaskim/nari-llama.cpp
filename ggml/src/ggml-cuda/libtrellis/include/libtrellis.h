@@ -70,6 +70,11 @@ int tq_decode(const tq_matrix* m, int what, int n0, int n_rows, void* out, tq_dt
               void* stream);
 int tq_decode_transposed_f16(const tq_matrix* m, int n0, int n_rows, void* out, void* stream);
 int tq_volta_gemm_fused(const tq_matrix* m, const void* half_rows, int rows, float* out, void* stream);
+// 1-64 rows of fp16 inputs (x[row * K + k], 16-byte aligned) times the dequantized matrix; splits > 1 needs
+// splits * rows * N floats of partial. tq_volta_small_splits picks the splits for a shape.
+int tq_volta_small_splits(int K, int N, int rows);
+int tq_volta_gemm_small(const tq_matrix* m, const void* half_rows, int rows, float* out, float* partial, int splits,
+                        void* stream);
 
 #define TQ_HAS_GET_ROWS 1
 // Decode the requested output rows as contiguous f32, with optional 128-point input Hadamard.
