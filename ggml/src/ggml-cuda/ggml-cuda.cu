@@ -4408,6 +4408,126 @@ static bool ggml_cuda_can_fuse_add_rms_norm_mul(const ggml_cgraph * cgraph, int 
     return !overlap(add, mul);
 }
 
+static bool ggml_cuda_gdn_f32(const ggml_tensor * t, int cols, int rows) {
+    return t->type == GGML_TYPE_F32 && t->ne[0] == cols && t->ne[1] == rows &&
+           t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+}
+
+static bool ggml_cuda_gdn_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t a_start = (uintptr_t) a->data;
+    const uintptr_t b_start = (uintptr_t) b->data;
+    return a_start < b_start + ggml_nbytes(b) && b_start < a_start + ggml_nbytes(a);
+}
+
+// Match compute nodes across metadata-only nodes whose data pointers are already set.
+template <size_t N>
+static bool ggml_cuda_gdn_match(const ggml_cgraph * graph, int start, const ggml_op (&ops)[N], int (&idx)[N]) {
+    int i = start;
+    for (size_t n = 0; n < N; ++n, ++i) {
+        while (i < graph->n_nodes && (graph->nodes[i]->op == GGML_OP_VIEW || graph->nodes[i]->op == GGML_OP_RESHAPE)) {
+            ++i;
+        }
+        if (i >= graph->n_nodes || graph->nodes[i]->op != ops[n]) {
+            return false;
+        }
+        idx[n] = i;
+    }
+    return true;
+}
+
+static int ggml_cuda_try_gdn_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY };
+    int idx[6];
+    if (!ggml_cuda_gdn_match(graph, i, ops, idx)) {
+        return 0;
+    }
+    const ggml_tensor * norm = graph->nodes[idx[0]];
+    ggml_tensor * scale      = graph->nodes[idx[1]];
+    const ggml_tensor * add  = graph->nodes[idx[2]];
+    const ggml_tensor * soft = graph->nodes[idx[3]];
+    ggml_tensor * gate       = graph->nodes[idx[4]];
+    ggml_tensor * sigmoid    = graph->nodes[idx[5]];
+
+    const ggml_tensor * qk   = norm->src[0];
+    const ggml_tensor * beta = sigmoid->src[0];
+    if (scale->src[0] != norm || ggml_get_op_params_f32(scale, 1) != 0.0f ||
+        ggml_get_unary_op(soft) != GGML_UNARY_OP_SOFTPLUS || soft->src[0] != add || gate->src[0] != soft ||
+        ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+        !ggml_cuda_gdn_f32(qk, 128, 32) || !ggml_cuda_gdn_f32(scale, 128, 32) ||
+        !ggml_cuda_is_aligned(qk, 16) || !ggml_cuda_is_aligned(scale, 16) ||
+        !ggml_cuda_gdn_f32(beta, 1, 48) || !ggml_cuda_gdn_f32(sigmoid, 1, 48)) {
+        return 0;
+    }
+
+    const ggml_tensor * alpha = add->src[0];
+    const ggml_tensor * bias  = add->src[1];
+    const ggml_tensor * a     = gate->src[1];
+    for (const ggml_tensor * t : { add, soft, (const ggml_tensor *) gate, alpha, bias, a }) {
+        if (!ggml_cuda_gdn_f32(t, 48, 1)) {
+            return 0;
+        }
+    }
+
+    const int outputs[] = { idx[1], idx[4], idx[5] };
+    if (!ggml_can_fuse_subgraph_ext(graph, idx, 6, ops, outputs, 3)) {
+        return 0;
+    }
+    // The Q/K blocks and the gate blocks run independently. Each gate lane reads
+    // all its inputs before writing, so overlapping gate vectors need the same base.
+    const ggml_tensor * inputs[] = { qk, alpha, beta, bias, a };
+    const ggml_tensor * dsts[]   = { scale, gate, sigmoid };
+    for (int j = 0; j < 3; ++j) {
+        for (int k = 0; k < 5; ++k) {
+            const bool same_lane = (j == 0) == (k == 0) && dsts[j]->data == inputs[k]->data;
+            if (!same_lane && ggml_cuda_gdn_overlap(dsts[j], inputs[k])) {
+                return 0;
+            }
+        }
+        for (int k = 0; k < j; ++k) {
+            if (ggml_cuda_gdn_overlap(dsts[j], dsts[k])) {
+                return 0;
+            }
+        }
+    }
+    ggml_cuda_op_gdn_prepare(ctx, norm, scale, add, gate, sigmoid);
+    return idx[5] - i;
+}
+
+static int ggml_cuda_try_gdn_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    int idx[4];
+    if (!ggml_cuda_gdn_match(graph, i, ops, idx)) {
+        return 0;
+    }
+    const ggml_tensor * norm = graph->nodes[idx[0]];
+    const ggml_tensor * mul  = graph->nodes[idx[1]];
+    const ggml_tensor * silu = graph->nodes[idx[2]];
+    ggml_tensor * dst        = graph->nodes[idx[3]];
+    const ggml_tensor * x    = norm->src[0];
+    const ggml_tensor * z    = silu->src[0];
+    const ggml_tensor * w    = mul->src[1];
+    if (x->view_src == nullptr || x->view_src->op != GGML_OP_GATED_DELTA_NET || x->view_offs != 0 ||
+        mul->src[0] != norm || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        dst->src[0] != mul || dst->src[1] != silu ||
+        !ggml_cuda_gdn_f32(w, 128, 1) || !ggml_cuda_is_aligned(w, 16)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { x, z, mul, (const ggml_tensor *) dst }) {
+        if (!ggml_cuda_gdn_f32(t, 128, 48) || !ggml_cuda_is_aligned(t, 16)) {
+            return 0;
+        }
+    }
+    const int outputs[] = { idx[3] };
+    if (!ggml_can_fuse_subgraph_ext(graph, idx, 4, ops, outputs, 1) ||
+        ggml_cuda_gdn_overlap(dst, w) ||
+        (dst->data != x->data && ggml_cuda_gdn_overlap(dst, x)) ||
+        (dst->data != z->data && ggml_cuda_gdn_overlap(dst, z))) {
+        return 0;
+    }
+    ggml_cuda_op_gdn_gated_norm(ctx, norm, w, z, dst);
+    return idx[3] - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -4425,6 +4545,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     const int trellis_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (node->op == GGML_OP_RMS_NORM && cuda_ctx->graph_has_trellis_op && trellis_cc == GGML_CUDA_CC_VOLTA &&
+        node->ne[0] == 128 && node->ne[2] == 1 && node->ne[3] == 1 &&
+        cuda_ctx->stream_context().concurrent_events.empty() && !ggml_cuda_trellis_trial("no-gdn-fusion")) {
+        int skip = 0;
+        if (node->ne[1] == 32) {
+            skip = ggml_cuda_try_gdn_prepare(*cuda_ctx, cgraph, i);
+        } else if (node->ne[1] == 48) {
+            skip = ggml_cuda_try_gdn_gated_norm(*cuda_ctx, cgraph, i);
+        }
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
     // measured for single-token decode of models with coded linears only, so not enabled for other graphs yet
     if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && ggml_nrows(node) == 1 &&
             cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i)) {

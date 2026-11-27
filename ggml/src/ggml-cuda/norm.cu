@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 template <int block_size>
@@ -274,6 +275,71 @@ static __global__ void rms_norm_f32(const T *     x,
             }
         }
     }
+}
+
+// Match the float4 accumulation and warp reduction of rms_norm_f32<float, 32, 1, true>.
+static __device__ __forceinline__ float gdn_rms_scale(const float4 x, const float eps) {
+    float sum = 0.0f;
+    sum += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
+    sum = block_reduce<block_reduce_method::SUM, 32, float>(sum, nullptr);
+    return rsqrtf(sum / 128.0f + eps);
+}
+
+static __global__ void gdn_prepare_f32(const float4 * qk, float4 * qk_out, float eps, float norm_scale,
+                                       const float * alpha, const float * bias, const float * a, float * gate,
+                                       const float * beta, float * beta_out) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    if (blockIdx.x < 32) {
+        const int i = blockIdx.x * 32 + threadIdx.x;
+        const float4 x = qk[i];
+        const float scale = gdn_rms_scale(x, eps);
+        qk_out[i] = make_float4(norm_scale * (scale * x.x), norm_scale * (scale * x.y),
+                                norm_scale * (scale * x.z), norm_scale * (scale * x.w));
+    } else {
+        const int i = (blockIdx.x - 32) * 32 + threadIdx.x;
+        if (i < 48) {
+            const float gate_val = ggml_cuda_op_softplus_single(alpha[i] + bias[i]) * a[i];
+            const float beta_val = ggml_cuda_op_sigmoid_single(beta[i]);
+            gate[i] = gate_val;
+            beta_out[i] = beta_val;
+        }
+    }
+}
+
+static __global__ void gdn_gated_norm_f32(const float4 * input, const float4 * weight,
+                                          const float4 * z, float4 * dst, float eps) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int i = blockIdx.x * 32 + threadIdx.x;
+    const float4 x = input[i];
+    const float4 w = weight[threadIdx.x];
+    const float4 g = z[i];
+    const float scale = gdn_rms_scale(x, eps);
+    dst[i] = make_float4(ggml_cuda_op_silu_single(g.x) * ((scale * x.x) * w.x),
+                         ggml_cuda_op_silu_single(g.y) * ((scale * x.y) * w.y),
+                         ggml_cuda_op_silu_single(g.z) * ((scale * x.z) * w.z),
+                         ggml_cuda_op_silu_single(g.w) * ((scale * x.w) * w.w));
+}
+
+void ggml_cuda_op_gdn_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, ggml_tensor * scale,
+                              const ggml_tensor * add, ggml_tensor * gate, ggml_tensor * sigmoid) {
+    const ggml_cuda_kernel_launch_params params(dim3(34), dim3(32), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gdn_prepare_f32, params, (const float4 *) norm->src[0]->data, (float4 *) scale->data,
+                            ggml_get_op_params_f32(norm, 0), ggml_get_op_params_f32(scale, 0),
+                            (const float *) add->src[0]->data, (const float *) add->src[1]->data,
+                            (const float *) gate->src[1]->data, (float *) gate->data,
+                            (const float *) sigmoid->src[0]->data, (float *) sigmoid->data);
+}
+
+void ggml_cuda_op_gdn_gated_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * weight,
+                                 const ggml_tensor * z, ggml_tensor * dst) {
+    const ggml_cuda_kernel_launch_params params(dim3(48), dim3(32), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gdn_gated_norm_f32, params, (const float4 *) norm->src[0]->data,
+                            (const float4 *) weight->data, (const float4 *) z->data, (float4 *) dst->data,
+                            ggml_get_op_params_f32(norm, 0));
 }
 
 template <int block_size>
