@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "common.cuh"
 
+#include <algorithm>
+#include <unordered_map>
+
 namespace {
 
 struct Q8Block {
@@ -45,6 +48,43 @@ __device__ __forceinline__ void decode_weights(const uint32_t (&w)[2 * tq::Plan<
     v[7] = decode_digit_sum(tq::state<BITS, 7>(r), mult);
 }
 
+// One 16x16 tile at TOKENS prepacked activation rows (tiles: this input tile's rows).
+template <int BITS, int TOKENS>
+__device__ __forceinline__ void packed_tile(const uint32_t (&w)[2 * tq::Plan<BITS>::ANCH], const tq::Plan<BITS>& plan,
+                                            uint32_t mult, const tq_q8_tile* tiles, int q, float (&low)[TOKENS],
+                                            float (&high)[TOKENS]) {
+    // 4 w = (sum of the masked product bytes) - 504, so dotting the masked products with the replicated
+    // activation bytes and adding the stored -504 sum gives 4 times the q8 dot; the stored scale has the 1/4.
+    uint32_t r[tq::Plan<BITS>::ANCH];
+    tq::anchors<BITS>(w, plan, r);
+        const uint32_t p0 = (tq::state<BITS, 0>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p1 = (tq::state<BITS, 1>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p2 = (tq::state<BITS, 2>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p3 = (tq::state<BITS, 3>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p4 = (tq::state<BITS, 4>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p5 = (tq::state<BITS, 5>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p6 = (tq::state<BITS, 6>(r) * mult) & 0xfcfcfcfcu;
+    const uint32_t p7 = (tq::state<BITS, 7>(r) * mult) & 0xfcfcfcfcu;
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        const auto& group = tiles[t].groups[q];
+        const uint4 rep = __ldg(reinterpret_cast<const uint4*>(group.rep));
+        const uint2 sb = __ldg(reinterpret_cast<const uint2*>(&group.scale));
+        int lo = static_cast<int>(sb.y), hi = lo;
+        lo = dp4a_us(p0, rep.x, lo);
+        lo = dp4a_us(p1, rep.y, lo);
+        lo = dp4a_us(p2, rep.z, lo);
+        lo = dp4a_us(p3, rep.w, lo);
+        hi = dp4a_us(p4, rep.x, hi);
+        hi = dp4a_us(p5, rep.y, hi);
+        hi = dp4a_us(p6, rep.z, hi);
+        hi = dp4a_us(p7, rep.w, hi);
+        const float s = __uint_as_float(sb.x);
+        low[t] = fmaf(static_cast<float>(lo), s, low[t]);
+        high[t] = fmaf(static_cast<float>(hi), s, high[t]);
+    }
+}
+
 // Each warp decodes a 16x16 tile and keeps two outputs per group of four lanes.
 // The warps cover different input tiles and reduce their partials in shared memory.
 // Limit register use for the larger packed batches so more blocks fit per SM.
@@ -72,37 +112,7 @@ __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_dp4a(tq_
             w[2 * a + 1] = __ldg(tile + plan.hi[a]);
         }
         if constexpr (PREPACKED) {
-            // 4 w = (sum of the masked product bytes) - 504, so dotting the masked products with the replicated
-            // activation bytes and adding the stored -504 sum gives 4 times the q8 dot; the stored scale has the 1/4.
-            uint32_t r[tq::Plan<BITS>::ANCH];
-            tq::anchors<BITS>(w, plan, r);
-            const uint32_t mult = m.mult;
-            const uint32_t p0 = (tq::state<BITS, 0>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p1 = (tq::state<BITS, 1>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p2 = (tq::state<BITS, 2>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p3 = (tq::state<BITS, 3>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p4 = (tq::state<BITS, 4>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p5 = (tq::state<BITS, 5>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p6 = (tq::state<BITS, 6>(r) * mult) & 0xfcfcfcfcu;
-            const uint32_t p7 = (tq::state<BITS, 7>(r) * mult) & 0xfcfcfcfcu;
-#pragma unroll
-            for (int t = 0; t < TOKENS; ++t) {
-                const auto& group = tiles[k * TOKENS + t].groups[q];
-                const uint4 rep = __ldg(reinterpret_cast<const uint4*>(group.rep));
-                const uint2 sb = __ldg(reinterpret_cast<const uint2*>(&group.scale));
-                int lo = static_cast<int>(sb.y), hi = lo;
-                lo = dp4a_us(p0, rep.x, lo);
-                lo = dp4a_us(p1, rep.y, lo);
-                lo = dp4a_us(p2, rep.z, lo);
-                lo = dp4a_us(p3, rep.w, lo);
-                hi = dp4a_us(p4, rep.x, hi);
-                hi = dp4a_us(p5, rep.y, hi);
-                hi = dp4a_us(p6, rep.z, hi);
-                hi = dp4a_us(p7, rep.w, hi);
-                const float s = __uint_as_float(sb.x);
-                low[t] = fmaf(static_cast<float>(lo), s, low[t]);
-                high[t] = fmaf(static_cast<float>(hi), s, high[t]);
-            }
+            packed_tile<BITS, TOKENS>(w, plan, m.mult, tiles + k * TOKENS, q, low, high);
             continue;
         }
         int v[8];
@@ -153,6 +163,34 @@ __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_dp4a(tq_
 #endif
 }
 
+// A warp's 32 consecutive inputs (lane l: input 16 tile + l) as q8 tiles tile and tile + 1, rows apart per tile.
+__device__ __forceinline__ void quantize32(float value, int lane, int tile0, const __half* scales, int rows,
+                                           tq_q8_tile* out) {
+    const int col = 16 * ((lane / 4) % 2) + 2 * (lane % 4);
+    {
+        const float amax = tq::warp_max(fabsf(value));
+        // Match the q8_1 quantizer in ggml-cuda, which is built with fast math.
+        const float d = amax * (1.f / 127.f);
+        const int q = amax == 0.f ? 0 : int(roundf(__fdividef(value, d)));
+        const int q0 = __shfl_sync(0xffffffffu, q, col);
+        const int q1 = __shfl_sync(0xffffffffu, q, col + 1);
+        const int q2 = __shfl_sync(0xffffffffu, q, col + 8);
+        const int q3 = __shfl_sync(0xffffffffu, q, col + 9);
+        if (lane < 8) {
+            const int tile = tile0 + lane / 4;
+            const int lo = __byte_perm(q0, q1, 0x0040);
+            const int hi = __byte_perm(q2, q3, 0x0040);
+            const float scale = __half2float(scales[tile]) * __half2float(__float2half(d));
+            const int act = __byte_perm(lo, hi, 0x5410);
+            auto& group = out[tile * rows].groups[lane % 4];
+            *reinterpret_cast<uint4*>(group.rep) = make_uint4(__byte_perm(act, 0, 0x0000), __byte_perm(act, 0, 0x1111),
+                                                              __byte_perm(act, 0, 0x2222), __byte_perm(act, 0, 0x3333));
+            *reinterpret_cast<uint2*>(&group.scale) =
+                make_uint2(__float_as_uint(scale * 0.25f), uint32_t(-504 * __dp4a(act, 0x01010101, 0)));
+        }
+    }
+}
+
 // Each warp quantizes one q8_1 block, or four blocks after a 128-point input rotation.
 template <bool HAD128>
 __global__ void quantize_tiles(const float* x, int64_t stride, const float* pre, const __half* scales, int K,
@@ -172,31 +210,215 @@ __global__ void quantize_tiles(const float* x, int64_t stride, const float* pre,
     }
     if constexpr (HAD128) tq::hadamard128(v, lane);
 
-    const int col = 16 * ((lane / 4) % 2) + 2 * (lane % 4);
 #pragma unroll
-    for (int i = 0; i < GROUPS; ++i) {
-        const float value = HAD128 ? v[i] * 0x1.6a09e6p-4f : v[i];
-        const float amax = tq::warp_max(fabsf(value));
-        // Match the q8_1 quantizer in ggml-cuda, which is built with fast math.
-        const float d = amax * (1.f / 127.f);
-        const int q = amax == 0.f ? 0 : int(roundf(__fdividef(value, d)));
-        const int q0 = __shfl_sync(0xffffffffu, q, col);
-        const int q1 = __shfl_sync(0xffffffffu, q, col + 1);
-        const int q2 = __shfl_sync(0xffffffffu, q, col + 8);
-        const int q3 = __shfl_sync(0xffffffffu, q, col + 9);
-        if (lane < 8) {
-            const int tile = base / 16 + 2 * i + lane / 4;
-            const int lo = __byte_perm(q0, q1, 0x0040);
-            const int hi = __byte_perm(q2, q3, 0x0040);
-            const float scale = __half2float(scales[tile]) * __half2float(__float2half(d));
-            const int act = __byte_perm(lo, hi, 0x5410);
-            auto& group = out[tile * rows].groups[lane % 4];
-            *reinterpret_cast<uint4*>(group.rep) = make_uint4(__byte_perm(act, 0, 0x0000), __byte_perm(act, 0, 0x1111),
-                                                              __byte_perm(act, 0, 0x2222), __byte_perm(act, 0, 0x3333));
-            *reinterpret_cast<uint2*>(&group.scale) =
-                make_uint2(__float_as_uint(scale * 0.25f), uint32_t(-504 * __dp4a(act, 0x01010101, 0)));
+    for (int i = 0; i < GROUPS; ++i) quantize32(HAD128 ? v[i] * 0x1.6a09e6p-4f : v[i], lane, base / 16 + 2 * i, scales, rows, out);
+}
+
+
+// ---- tq_linear_dp4a ---------------------------------------------------------------------------------------------
+// Counters per linear (zero between launches, each launch puts them back): 1 producers done, 2 output blocks (or
+// tiles) finished, 4.. the splits done per output tile, 260.. the output tiles done per output block.
+constexpr int LIN_SLOTS = 1024, LIN_COUNTERS = 512, LIN_SPLIT0 = 4, LIN_GROUP0 = 260;
+__device__ unsigned lin_counters[LIN_SLOTS * LIN_COUNTERS];
+
+// A release add: the block's earlier writes (ordered by a barrier before it) are visible before the count is.
+__device__ __forceinline__ unsigned add_release(unsigned* p, unsigned v) {
+    unsigned old;
+    asm volatile("atom.add.release.gpu.global.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+
+// the shared memory a launch needs: an rht tile of its largest rotation, at least the partial sums of the product
+int lin_smem(int in_block, int out_block) {
+    const int b = std::max(in_block > 128 ? in_block : 0, out_block > 128 ? out_block : 0);
+    return std::max<int>(WARPS * 16, b / 32 * 33) * int(sizeof(float));
+}
+
+template <int B>
+__device__ __forceinline__ void lin_produce_rht(const tq_linear_args& a, int base, float* smem) {
+    auto& tile = *reinterpret_cast<float (*)[B / 32][33]>(smem);
+    tq::rht_row_stages<B, WARPS * 32>(a.x, a.pin, a.pre, base, tile);
+    const auto* scales = static_cast<const __half*>(a.m.block_scale);
+    const int lane = threadIdx.x % 32;
+#pragma unroll
+    for (int i = 0; i < B / (WARPS * 32); ++i) {
+        const int k = threadIdx.x + i * WARPS * 32;
+        quantize32(tile[k / 32][lane] * a.in_c, lane, (base + k - lane) / 16, scales, 1, a.q8);
+    }
+}
+
+template <int B>
+__device__ __forceinline__ void lin_out_rht(const tq_linear_args& a, int base, float* smem) {
+    auto& tile = *reinterpret_cast<float (*)[B / 32][33]>(smem);
+    tq::rht_row_stages<B, WARPS * 32>(a.y, nullptr, nullptr, base, tile);
+    const int lane = threadIdx.x % 32;
+#pragma unroll
+    for (int i = 0; i < B / (WARPS * 32); ++i) {
+        const int k = threadIdx.x + i * WARPS * 32, n = base + k;
+        a.dst[a.pout_inv ? a.pout_inv[n] : n] = tile[k / 32][lane] * a.out_c * a.post[n];
+    }
+}
+
+template <int BITS>
+__global__ void __launch_bounds__(WARPS * 32, 5) linear_dp4a(const tq_linear_args a, unsigned* cnt, int producers,
+                                                          int split) {
+#if __CUDA_ARCH__ == 700
+    extern __shared__ float smem[];
+    __shared__ unsigned role;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int K = a.m.K, N = a.m.N;
+    // The producers are the first blocks, which the hardware starts first, so they run before anyone waits on them.
+    const unsigned blk = blockIdx.x;
+    if (blk < unsigned(producers)) {
+        if (a.in_block == 128) {
+            const int base = (blk * WARPS + warp) * 128;
+            if (base < K) {
+                float v[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int k = base + lane + 32 * i;
+                    v[i] = a.pre != nullptr ? a.x[k] * a.pre[k] : a.x[k];
+                }
+                tq::hadamard128(v, lane);
+                const auto* scales = static_cast<const __half*>(a.m.block_scale);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) quantize32(v[i] * 0x1.6a09e6p-4f, lane, base / 16 + 2 * i, scales, 1, a.q8);
+            }
+        } else if (a.in_block == 1024) {
+            lin_produce_rht<1024>(a, blk * 1024, smem);
+        } else {
+            lin_produce_rht<2048>(a, blk * 2048, smem);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) add_release(cnt + 1, 1u);
+    } else {
+        const unsigned u = blk - producers;
+        const int nt = u / split, sk = u % split;
+        const unsigned kt = unsigned(K) / 16, k0 = sk * kt / split, k1 = (sk + 1) * kt / split;
+        const auto* codes = static_cast<const uint32_t*>(a.m.codes) + nt * a.m.tile_stride_n * (8 * BITS);
+        const int q = lane % 4, g = lane / 4;
+        const tq::Plan<BITS> plan(lane);
+        float low[1] = {}, high[1] = {};
+        // two tiles per step, both loaded before either is decoded, to keep the loads in flight; the pointers step
+        // so the second tile's loads are immediate offsets of the first's
+        constexpr int NW = 2 * tq::Plan<BITS>::ANCH, STEP = WARPS * 8 * BITS;
+        const uint32_t* tile = codes + (k0 + warp) * (8 * BITS);
+        const tq_q8_tile* act = a.q8 + k0 + warp;
+        const uint32_t mult = a.m.mult;
+        unsigned k = k0 + warp;
+        uint32_t w0[NW], w1[NW];
+        auto load2 = [&]() {
+#pragma unroll
+            for (int i = 0; i < tq::Plan<BITS>::ANCH; ++i) {
+                w0[2 * i] = __ldg(tile + plan.lo[i]);
+                w0[2 * i + 1] = __ldg(tile + plan.hi[i]);
+                w1[2 * i] = __ldg(tile + STEP + plan.lo[i]);
+                w1[2 * i + 1] = __ldg(tile + STEP + plan.hi[i]);
+            }
+        };
+        // the weights do not depend on the producers: the first ones are in flight while the block waits
+        if (k + WARPS < k1) load2();
+        if (threadIdx.x == 0) {
+            while (*reinterpret_cast<volatile unsigned*>(cnt + 1) < unsigned(producers)) __nanosleep(32);
+        }
+        __syncthreads();
+        for (; k + WARPS < k1;) {
+            packed_tile<BITS, 1>(w0, plan, mult, act, q, low, high);
+            packed_tile<BITS, 1>(w1, plan, mult, act + WARPS, q, low, high);
+            k += 2 * WARPS, tile += 2 * STEP, act += 2 * WARPS;
+            if (k + WARPS < k1) load2();
+        }
+        if (k < k1) {
+            uint32_t w0[NW];
+#pragma unroll
+            for (int i = 0; i < tq::Plan<BITS>::ANCH; ++i) {
+                w0[2 * i] = __ldg(tile + plan.lo[i]);
+                w0[2 * i + 1] = __ldg(tile + plan.hi[i]);
+            }
+            packed_tile<BITS, 1>(w0, plan, mult, act, q, low, high);
+        }
+        float (&partial)[WARPS][16] = *reinterpret_cast<float (*)[WARPS][16]>(smem);
+        low[0] += __shfl_xor_sync(0xffffffffu, low[0], 1);
+        low[0] += __shfl_xor_sync(0xffffffffu, low[0], 2);
+        high[0] += __shfl_xor_sync(0xffffffffu, high[0], 1);
+        high[0] += __shfl_xor_sync(0xffffffffu, high[0], 2);
+        if (q == 0) {
+            partial[warp][g] = low[0];
+            partial[warp][g + 8] = high[0];
+        }
+        __syncthreads();
+        const int n = nt * 16 + lane;
+        float sum = 0;
+        if (warp == 0 && lane < 16) {
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) sum += partial[w][lane];
+        }
+        bool last = true, finisher = a.out_block == 0 && split == 1;
+        if (split > 1) {
+            // the last split of this output tile adds the partials in split order
+            if (warp == 0 && lane < 16) a.part[sk * N + n] = sum;
+            __syncthreads();
+            if (threadIdx.x == 0) role = add_release(cnt + LIN_SPLIT0 + nt, 1u) == unsigned(split - 1);
+            __syncthreads();
+            last = role;
+            finisher = last && a.out_block == 0;
+            if (last && warp == 0 && lane < 16) {
+                if (lane == 0) cnt[LIN_SPLIT0 + nt] = 0;
+                sum = 0;
+                for (int s2 = 0; s2 < split; ++s2) sum += __ldcg(a.part + s2 * N + n);
+            }
+        }
+        if (last) {
+            if (a.out_block == 0) {
+                if (warp == 0 && lane < 16) a.dst[a.pout_inv ? a.pout_inv[n] : n] = sum * a.post[n];
+            } else {
+                // the last output tile of an output block rotates it
+                if (warp == 0 && lane < 16) a.y[n] = sum;
+                __syncthreads();
+                const int grp = nt * 16 / a.out_block;
+                if (threadIdx.x == 0) role = add_release(cnt + LIN_GROUP0 + grp, 1u) == unsigned(a.out_block / 16 - 1);
+                __syncthreads();
+                finisher = role;
+                if (role) {
+                    if (threadIdx.x == 0) cnt[LIN_GROUP0 + grp] = 0;
+                    const int base = grp * a.out_block;
+                    if (a.out_block == 128) {
+                        if (warp == 0) {
+                            float v[4];
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) v[i] = __ldcg(a.y + base + lane + 32 * i);
+                            tq::hadamard128(v, lane);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const int o = base + lane + 32 * i;
+                                a.dst[a.pout_inv ? a.pout_inv[o] : o] = v[i] * a.out_c * a.post[o];
+                            }
+                        }
+                    } else if (a.out_block == 1024) {
+                        lin_out_rht<1024>(a, base, smem);
+                    } else if (a.out_block == 2048) {
+                        lin_out_rht<2048>(a, base, smem);
+                    } else {
+                        lin_out_rht<4096>(a, base, smem);
+                    }
+                }
+            }
+        }
+        // the block finishing the last output block (or tile) knows every block is past the wait
+        const unsigned units = a.out_block > 0 ? N / a.out_block : N / 16;
+        if (finisher && threadIdx.x == 0 && atomicAdd(cnt + 2, 1u) == units - 1) {
+            cnt[1] = 0;
+            cnt[2] = 0;
         }
     }
+#endif
+}
+
+int linear_split(int K, int N) {
+    constexpr int target = 640;  // blocks to aim for: two per SM slot of a 16-output tile
+    const int tiles = N / 16, kt = K / 16;
+    if (tiles >= LIN_GROUP0 - LIN_SPLIT0 || tiles * 2 > target) return 1;
+    return std::max(1, std::min(kt / (2 * WARPS), (target + tiles - 1) / tiles));
 }
 
 __device__ __forceinline__ int pack_legacy(int a, int b, int c, int d) {
@@ -342,4 +564,48 @@ extern "C" int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_
 extern "C" int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,
                                float* out, void* stream) {
     return tq_gemv_dp4a_f32_batch(m, x, m ? m->K : 0, 1, pre, had128, scratch, out, stream);
+}
+
+extern "C" int tq_linear_dp4a_split(int K, int N) { return linear_split(K, N); }
+
+extern "C" int tq_linear_dp4a(const tq_linear_args* a, void* stream) {
+    if (a == nullptr) return tq::fail(TQ_E_ARG, "tq_linear_dp4a: null args");
+    const tq_matrix& m = a->m;
+    if (int e = tq::check_matrix(&m, 128, "tq_linear_dp4a")) return e;
+    const int split = linear_split(m.K, m.N);
+    const bool in_ok = (a->in_block == 128 && a->pin == nullptr) ||
+                       ((a->in_block == 1024 || a->in_block == 2048) && m.K % a->in_block == 0);
+    const bool out_ok = a->out_block == 0 || ((a->out_block == 128 || a->out_block == 1024 || a->out_block == 2048 ||
+                                               a->out_block == 4096) && m.N % a->out_block == 0 &&
+                                              m.N / a->out_block <= LIN_COUNTERS - LIN_GROUP0);
+    if (a->x == nullptr || a->dst == nullptr || a->q8 == nullptr || a->post == nullptr || m.block_scale == nullptr ||
+        m.tile_stride_k != 1 || !in_ok || !out_ok || (a->out_block > 0 && a->y == nullptr) ||
+        (split > 1 && a->part == nullptr))
+        return tq::fail(TQ_E_ARG, "tq_linear_dp4a: unsupported sides, layout or buffers");
+    if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_linear_dp4a: needs sm_70");
+    // a counter slot per matrix, so linears on concurrent streams never share one
+    static std::unordered_map<const void*, int> slots;
+    static unsigned* counters = nullptr;
+    if (counters == nullptr) {
+        if (int e = tq::check(cudaGetSymbolAddress(reinterpret_cast<void**>(&counters), lin_counters), "tq_linear_dp4a")) return e;
+    }
+    auto it = slots.find(m.codes);
+    if (it == slots.end()) {
+        if (slots.size() >= size_t(LIN_SLOTS)) return tq::fail(TQ_E_ARG, "tq_linear_dp4a: out of counter slots");
+        it = slots.emplace(m.codes, int(slots.size())).first;
+    }
+    unsigned* cnt = counters + size_t(it->second) * LIN_COUNTERS;
+    const int producers = a->in_block == 128 ? (m.K / 128 + WARPS - 1) / WARPS : m.K / a->in_block;
+    const unsigned grid = producers + unsigned(m.N / 16) * split;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int smem = lin_smem(a->in_block, a->out_block);
+    switch (m.bits) {
+        case 1: linear_dp4a<1><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
+        case 2: linear_dp4a<2><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
+        case 3: linear_dp4a<3><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
+        case 4: linear_dp4a<4><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
+        case 5: linear_dp4a<5><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
+        default: linear_dp4a<6><<<grid, WARPS * 32, smem, s>>>(*a, cnt, producers, split); break;
+    }
+    return tq::check(cudaGetLastError(), "tq_linear_dp4a launch");
 }

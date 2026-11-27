@@ -104,6 +104,32 @@ int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int h
 int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const float* pre,
                           int had128, tq_q8_tile* scratch, float* out, void* stream);
 
+// One launch for a coded linear at one f32 column on Volta: the input side, the product and the output side.
+// dst = scatter_inv(post * c_out * H_out(y)), y = W^ x_rot, x_rot = had128(pre * x) / sqrt(128) (in_block 128) or
+// c_in * H_in(pre * x[pin]) (in_block 1024 or 2048); out_block 0 is post * y alone, else 128, 1024, 2048 or 4096.
+// The first blocks prepare x_rot in q8, the rest wait for them, then each multiplies 16 outputs over 1 / split of K;
+// the last block of a split or an output block finishes it. dst[pout_inv[n]] takes output n (identity if null).
+#define TQ_HAS_LINEAR_DP4A 1
+typedef struct {
+    tq_matrix m;
+    const float* x;
+    const int32_t* pin;
+    const float* pre;
+    int in_block;
+    float in_c;
+    int out_block;
+    float out_c;
+    const float* post;
+    const int32_t* pout_inv;
+    float* dst;
+    tq_q8_tile* q8;  // K/16 tiles
+    float* y;        // N floats when out_block > 0
+    float* part;     // split * N floats when split > 1
+} tq_linear_args;
+// the K split tq_linear_dp4a uses for this shape
+int tq_linear_dp4a_split(int K, int N);
+int tq_linear_dp4a(const tq_linear_args* a, void* stream);
+
 // ---- fused decode GEMV (1-64 token rows) -------------------------------------------------------------------------
 
 // out[t][n] = post[n] * T_out(y)[n] for t < rows, n < N, where y[t] = W^ x_rot[t], x_rot[t] = T_in(pre * x[t]):

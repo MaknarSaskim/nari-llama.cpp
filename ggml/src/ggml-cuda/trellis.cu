@@ -25,6 +25,8 @@ bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc) {
 #ifdef GGML_CUDA_TRELLIS
 #ifdef TQ_HAS_GEMV_DP4A
 #include "quantize.cuh"
+
+#include <unordered_map>
 #endif
 #include "unary.cuh"
 
@@ -282,6 +284,74 @@ static void trellis_volta_gemm(ggml_backend_cuda_context & ctx, const tq_matrix 
     }
 }
 
+#ifdef TQ_HAS_LINEAR_DP4A
+static __global__ void trellis_invert(const int32_t * idx, int32_t * inv, int n) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) {
+        inv[idx[j]] = j;
+    }
+}
+
+// the inverse of an output gather, made once per tensor: the fused linear scatters where the gather would read
+static const int32_t * trellis_inverse(const ggml_tensor * idx, int n, cudaStream_t stream) {
+    static std::unordered_map<const void *, int32_t *> cache;
+    const auto it = cache.find(idx->data);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    int32_t * inv = nullptr;
+    CUDA_CHECK(cudaMalloc(&inv, sizeof(int32_t) * n));
+    trellis_invert<<<(n + 255) / 256, 256, 0, stream>>>((const int32_t *) idx->data, inv, n);
+    CUDA_CHECK(cudaGetLastError());
+    cache.emplace(idx->data, inv);
+    return inv;
+}
+
+// one column through tq_linear_dp4a when its sides are ones the fused kernel has
+static bool trellis_volta_linear(ggml_backend_cuda_context & ctx, const trellis_op & o, bool had128, float * dst) {
+    const bool in_ok = had128 ? o.pin == nullptr : o.cols_kind == 1 && (o.cols_block == 1024 || o.cols_block == 2048);
+    const bool out_ok = o.rows_kind == 0 || (o.rows_kind == 1 && (o.rows_block == 128 || o.rows_block == 1024 ||
+                                                                  o.rows_block == 2048 || o.rows_block == 4096));
+    // Measured: a win where the separate launches' latencies dominate (few output tiles); the large linears lose more
+    // to the in-kernel handoffs than the launches cost them.
+    if (!in_ok || !out_ok || o.post == nullptr || o.N > 2048 || trellis_trial("no-linear")) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    tq_linear_args a = {};
+    a.m = o.matrix();
+    if (a.m.block_scale == nullptr || a.m.tile_stride_k != 1) {
+        return false;
+    }
+    const int K = o.K, N = o.N;
+    a.x = static_cast<const float *>(o.x->data);
+    a.pin = o.pin != nullptr ? static_cast<const int32_t *>(o.pin->data) : nullptr;
+    a.pre = static_cast<const float *>(o.pre->data);
+    a.in_block = had128 ? 128 : o.cols_block;
+    a.in_c = static_cast<float>(std::pow(static_cast<double>(a.in_block), -0.5));
+    a.out_block = o.rows_kind == 1 ? o.rows_block : 0;
+    a.out_c = a.out_block > 0 ? static_cast<float>(std::pow(static_cast<double>(a.out_block), -0.5)) : 1.f;
+    a.post = static_cast<const float *>(o.post->data);
+    a.pout_inv = o.pout != nullptr ? trellis_inverse(o.pout, N, stream) : nullptr;
+    a.dst = dst;
+    const int split = tq_linear_dp4a_split(K, N);
+    ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), K / 16);
+    ggml_cuda_pool_alloc<float> y(ctx.pool());
+    ggml_cuda_pool_alloc<float> part(ctx.pool());
+    if (a.out_block > 0) {
+        y.alloc(N);
+    }
+    if (split > 1) {
+        part.alloc(size_t(split) * N);
+    }
+    a.q8 = q8.ptr;
+    a.y = y.ptr;
+    a.part = part.ptr;
+    TRELLIS_CHECK(tq_linear_dp4a(&a, stream));
+    return true;
+}
+#endif
+
 static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o, float * dst) {
     cudaStream_t stream = ctx.stream();
     const int K = o.K, N = o.N, rows = o.T;
@@ -301,6 +371,11 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
     const bool had128 = packed && o.in_fused() && !trellis_trial("no-had-q8-fusion");
     const bool fuse_half = rows > gemv_rows && o.cols_kind == 1 && !trellis_trial("no-half-hadamard");
     const bool rotate_f32 = o.cols_kind != 0 && !had128 && !fuse_half;
+#ifdef TQ_HAS_LINEAR_DP4A
+    if (rows == 1 && packed && trellis_volta_linear(ctx, o, had128, dst)) {
+        return;
+    }
+#endif
     ggml_cuda_pool_alloc<float> xbuf(ctx.pool());
     if (o.pin != nullptr || rotate_f32 || (rows <= gemv_rows && !packed && pre != nullptr)) {
         xbuf.alloc(size_t(K) * rows);
