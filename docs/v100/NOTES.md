@@ -64,6 +64,10 @@ it costs about 1,150 kernels and about 28 ms.
 - **Perplexity**, WikiText-2 raw test, 512-token chunks, 40 chunks, KV q8_0. 3.0 bpw: 6.182. 2.5 bpw: 6.726.
   On the first 2 chunks of the 2.5 bpw file, GPU 6.8519 vs CPU 6.8510.
 - **MTP.** Answers and accepted-draft counts on the two test prompts stay the same across optimizations.
+  With MTP, the text can differ from plain greedy decoding at near-ties. The cause is upstream's flash attention
+  choice on Volta, not the TRELLIS kernels: VEC for 1 row, with Q quantized to Q8_1, and TILE for 2–4 rows, in F16. At
+  the same position, the logits differed by up to 0.14 between a 1-row and a multi-row batch, and batches of 2, 3 and
+  4 rows gave identical logits. Forcing VEC everywhere made the MTP texts match plain greedy.
 
 The reference is our own GPU build, checked against upstream's CPU path, on one card. These checks do not prove the
 kernels correct for shapes or models not tested here.
@@ -102,6 +106,8 @@ was 31–35.
 | Prefill WMMA and other GEMM variants | slower prefill |
 | Prefill at 250 W instead of 200 W | no gain: the card reached 78–79 °C and slowed down |
 | MTP draft head limited to the first N vocabulary rows | no gain: the output head's permutation spreads token IDs over all row blocks, and prose acceptance drops |
+| MTP draft confidence threshold (`--spec-draft-p-min` 0.5, 0.7, 0.85 with 3–6 drafts) | no gain: best with a threshold was 2% slower on prose than 3 drafts with none |
+| Higher-precision MTP block (Q8_0 or BF16 from `ggml-org/Qwen3.8-27B-GGUF` instead of Q6_K) | Q8_0: code +1.8%, prose −2.6%; BF16 slower on both; acceptance about the same |
 
 Two compiler lessons:
 - With an unsigned 32-bit tile index, `ptxas` recomputed the 64-bit address on every iteration: 34 → 28.8 tokens/s.

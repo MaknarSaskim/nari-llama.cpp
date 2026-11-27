@@ -111,7 +111,7 @@ The NariQ files have no MTP block. `scripts/graft-nariq-mtp.py` copies the MTP b
 a NariQ file. It checks the architecture, tokenizer and block layout of both files first. It was tested with
 `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` from
 [ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) (sha256
-`58fd8267…8c12f`):
+`58fd8267…8c12f`), whose MTP block is Q6_K. Q8_0 and BF16 MTP blocks were not faster (see the notes):
 
 ```sh
 pip install ./gguf-py
@@ -127,8 +127,14 @@ sha256sum Qwen3.8-27B-NariQ-3.0bpw-MTP-shared.gguf
 `-np 1` (one request at a time) is needed with MTP at this context size. With the server's default of 4 slots, the
 16 GB card runs out of memory.
 
-The grafted MTP block comes from a different quantization of the same model. It drafts tokens and the NariQ trunk
-verifies every one, so the output is the trunk's. Draft acceptance on our two test prompts was 86% for code and 53%
+The grafted MTP block comes from a different quantization of the same model. It only drafts tokens: the NariQ trunk
+verifies every one, so the draft never decides the output.
+
+The output with MTP can still differ slightly from decoding without it. On Volta, llama.cpp's flash attention uses
+one kernel for a single row (VEC, which quantizes Q to 8 bits) and another for 2 to 8 rows (TILE, F16). Plain decoding
+runs 1 row per step and MTP verification runs several, so at near-ties the greedy choice can change. In our prose test
+the two runs went "all year long" and "all year round". Both kernels are upstream code and both are within normal
+error; TILE was the closer of the two to an FP64 reference. Draft acceptance on our two test prompts was 86% for code and 53%
 for prose.
 
 ## Known limits
