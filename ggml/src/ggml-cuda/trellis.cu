@@ -415,17 +415,27 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         ybuf.alloc(size_t(N) * rows);
         y = ybuf.ptr;
     }
+    // a 128-point output side in the GEMV launch: it writes the raw products to gy and the rotated ones to y
+    const bool out128 = packed && o.out_fused() && o.pout == nullptr && N % 128 == 0 && !trellis_trial("no-out128");
+    const tq_dp4a_out128 oside = {post, y, static_cast<float>(std::pow(128.0, -0.5))};
+    const tq_dp4a_out128 * gside = out128 ? &oside : nullptr;
+    ggml_cuda_pool_alloc<float> rawbuf(ctx.pool());
+    float * gy = y;
+    if (out128) {
+        rawbuf.alloc(size_t(N) * rows);
+        gy = rawbuf.ptr;
+    }
 #ifdef TQ_HAS_GEMV_DP4A_RHT
     if (rht_q8) {
         ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(K / 16) * rows);
         TRELLIS_CHECK(tq_gemv_dp4a_rht_batch(&m, x, xs, rows, o.pin != nullptr ? (const int32_t *) o.pin->data : nullptr,
-                                             pre, o.cols_block, q8.ptr, y, stream));
+                                             pre, o.cols_block, q8.ptr, gy, gside, stream));
     } else
 #endif
 #ifdef TQ_HAS_GEMV_DP4A_F32_BATCH
     if (packed) {
         ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(K / 16) * rows);
-        TRELLIS_CHECK(tq_gemv_dp4a_f32_batch(&m, x, xs, rows, pre, had128, q8.ptr, y, stream));
+        TRELLIS_CHECK(tq_gemv_dp4a_f32_batch(&m, x, xs, rows, pre, had128, q8.ptr, gy, gside, stream));
     } else
 #elif defined(TQ_HAS_GEMV_DP4A_F32)
     if (packed) {
@@ -448,7 +458,9 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         trellis_volta_gemm(ctx, m, x, xs, pre, fuse_half ? o.cols_block : 0, rows, y);
     }
 
-    if (o.rows_kind == 1) {
+    if (out128) {
+        // done by the GEMV
+    } else if (o.rows_kind == 1) {
         TRELLIS_CHECK(tq_rht(y, N, y, N, rows, N, o.rows_block, nullptr, post, stream));
     } else if (o.rows_kind == 2) {
         const int * parts = o.nparts > 0 ? o.parts : nullptr;

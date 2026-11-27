@@ -552,6 +552,51 @@ __global__ void __launch_bounds__(WARPS * 32, 5) linear_dp4a(const tq_linear_arg
 #endif
 }
 
+// a counter slot per matrix, so launches on concurrent streams never share one (null: none left)
+unsigned* lin_slot(const void* codes) {
+    static std::unordered_map<const void*, int> slots;
+    static unsigned* counters = nullptr;
+    if (counters == nullptr && cudaGetSymbolAddress(reinterpret_cast<void**>(&counters), lin_counters) != cudaSuccess)
+        return nullptr;
+    auto it = slots.find(codes);
+    if (it == slots.end()) {
+        if (slots.size() >= size_t(LIN_SLOTS)) return nullptr;
+        it = slots.emplace(codes, int(slots.size())).first;
+    }
+    return counters + size_t(it->second) * LIN_COUNTERS;
+}
+
+template <int BITS, int TOKENS>
+__global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_packed_out128(tq_matrix m, const tq_q8_tile* tiles,
+                                                                                    float* y, tq_dp4a_out128 side,
+                                                                                    unsigned* cnt) {
+#if __CUDA_ARCH__ == 700
+    __shared__ float partial[TOKENS][WARPS][16];
+    __shared__ unsigned last;
+    packed_block<BITS, TOKENS>(m, tiles, blockIdx.x, y, nullptr, partial);
+    // the last of the eight output tiles of a 128-output block rotates it, as tq_rht does
+    __syncthreads();
+    const int grp = blockIdx.x / 8;
+    if (threadIdx.x == 0) last = add_release(cnt + LIN_GROUP0 + grp, 1u) == 7;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) cnt[LIN_GROUP0 + grp] = 0;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (warp < TOKENS) {
+        const int64_t row = int64_t(warp) * m.N + grp * 128;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __ldcg(y + row + lane + 32 * i);
+        tq::hadamard128(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int k = grp * 128 + lane + 32 * i;
+            side.dst[row + lane + 32 * i] = v[i] * side.c * side.post[k];
+        }
+    }
+#endif
+}
+
 int linear_split(int K, int N) {
     constexpr int target = 640;  // blocks to aim for: two per SM slot of a 16-output tile
     const int tiles = N / 16, kt = K / 16;
@@ -627,23 +672,30 @@ __global__ void __launch_bounds__(WARPS * 32) legacy_gemv_dp4a(tq_matrix m, cons
 }
 
 template <int BITS, int ROWS>
-void launch_packed(const tq_matrix* m, const void* x, float* out, cudaStream_t stream) {
-    gemv_packed<BITS, ROWS><<<m->N / 16, WARPS * 32, 0, stream>>>(*m, static_cast<const tq_q8_tile*>(x), out);
+void launch_packed(const tq_matrix* m, const void* x, float* out, cudaStream_t stream, const tq_dp4a_out128* out128,
+                   unsigned* cnt) {
+    const auto* tiles = static_cast<const tq_q8_tile*>(x);
+    if (out128 != nullptr) {
+        gemv_packed_out128<BITS, ROWS><<<m->N / 16, WARPS * 32, 0, stream>>>(*m, tiles, out, *out128, cnt);
+    } else {
+        gemv_packed<BITS, ROWS><<<m->N / 16, WARPS * 32, 0, stream>>>(*m, tiles, out);
+    }
 }
 
 template <int BITS>
-void launch_dp4a(const tq_matrix* m, const void* x, int rows, float* out, cudaStream_t stream, bool packed = false) {
+void launch_dp4a(const tq_matrix* m, const void* x, int rows, float* out, cudaStream_t stream, bool packed = false,
+                 const tq_dp4a_out128* out128 = nullptr, unsigned* cnt = nullptr) {
     const int tiles = m->N / 16;
     if (packed) {
         switch (rows) {
-            case 1: launch_packed<BITS, 1>(m, x, out, stream); break;
-            case 2: launch_packed<BITS, 2>(m, x, out, stream); break;
-            case 3: launch_packed<BITS, 3>(m, x, out, stream); break;
-            case 4: launch_packed<BITS, 4>(m, x, out, stream); break;
-            case 5: launch_packed<BITS, 5>(m, x, out, stream); break;
-            case 6: launch_packed<BITS, 6>(m, x, out, stream); break;
-            case 7: launch_packed<BITS, 7>(m, x, out, stream); break;
-            default: launch_packed<BITS, 8>(m, x, out, stream); break;
+            case 1: launch_packed<BITS, 1>(m, x, out, stream, out128, cnt); break;
+            case 2: launch_packed<BITS, 2>(m, x, out, stream, out128, cnt); break;
+            case 3: launch_packed<BITS, 3>(m, x, out, stream, out128, cnt); break;
+            case 4: launch_packed<BITS, 4>(m, x, out, stream, out128, cnt); break;
+            case 5: launch_packed<BITS, 5>(m, x, out, stream, out128, cnt); break;
+            case 6: launch_packed<BITS, 6>(m, x, out, stream, out128, cnt); break;
+            case 7: launch_packed<BITS, 7>(m, x, out, stream, out128, cnt); break;
+            default: launch_packed<BITS, 8>(m, x, out, stream, out128, cnt); break;
         }
     } else if (rows == 1 && m->tile_stride_k == 1 && m->block_scale != nullptr) {
         gemv_dp4a<BITS, 1, true><<<tiles, WARPS * 32, 0, stream>>>(*m, x, rows, out);
@@ -657,14 +709,20 @@ void launch_dp4a(const tq_matrix* m, const void* x, int rows, float* out, cudaSt
     }
 }
 
-int dispatch_dp4a(const tq_matrix* m, const void* x, int rows, float* out, cudaStream_t stream, bool packed) {
+int dispatch_dp4a(const tq_matrix* m, const void* x, int rows, float* out, cudaStream_t stream, bool packed,
+                  const tq_dp4a_out128* out128 = nullptr) {
+    unsigned* cnt = nullptr;
+    if (out128 != nullptr) {
+        if (!packed || m->N % 128 || m->N / 128 > LIN_COUNTERS - LIN_GROUP0 || (cnt = lin_slot(m->codes)) == nullptr)
+            return tq::fail(TQ_E_ARG, "tq_gemv_dp4a: the 128-point output side needs packed rows and a counter slot");
+    }
     switch (m->bits) {
-        case 1: launch_dp4a<1>(m, x, rows, out, stream, packed); break;
-        case 2: launch_dp4a<2>(m, x, rows, out, stream, packed); break;
-        case 3: launch_dp4a<3>(m, x, rows, out, stream, packed); break;
-        case 4: launch_dp4a<4>(m, x, rows, out, stream, packed); break;
-        case 5: launch_dp4a<5>(m, x, rows, out, stream, packed); break;
-        default: launch_dp4a<6>(m, x, rows, out, stream, packed); break;
+        case 1: launch_dp4a<1>(m, x, rows, out, stream, packed, out128, cnt); break;
+        case 2: launch_dp4a<2>(m, x, rows, out, stream, packed, out128, cnt); break;
+        case 3: launch_dp4a<3>(m, x, rows, out, stream, packed, out128, cnt); break;
+        case 4: launch_dp4a<4>(m, x, rows, out, stream, packed, out128, cnt); break;
+        case 5: launch_dp4a<5>(m, x, rows, out, stream, packed, out128, cnt); break;
+        default: launch_dp4a<6>(m, x, rows, out, stream, packed, out128, cnt); break;
     }
     return tq::check(cudaGetLastError(), "tq_gemv_dp4a launch");
 }
@@ -680,7 +738,8 @@ extern "C" int tq_gemv_dp4a(const tq_matrix* m, const void* x, int rows, float* 
 }
 
 extern "C" int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_t stride, int rows,
-                                     const float* pre, int had128, tq_q8_tile* scratch, float* out, void* stream) {
+                                     const float* pre, int had128, tq_q8_tile* scratch, float* out,
+                                     const tq_dp4a_out128* out128, void* stream) {
     if (int e = tq::check_matrix(m, had128 ? 128 : 32, "tq_gemv_dp4a_f32_batch")) return e;
     constexpr int64_t max_f32_elements = INT64_MAX / sizeof(float);
     if (x == nullptr || scratch == nullptr || out == nullptr || m->block_scale == nullptr || m->tile_stride_k != 1 ||
@@ -696,12 +755,12 @@ extern "C" int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_
         quantize_tiles<false><<<dim3((m->K / 32 + 3) / 4, rows), threads, 0, s>>>(x, stride, pre, scale, m->K, rows, scratch);
     }
     if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_f32_batch quantize launch")) return e;
-    return dispatch_dp4a(m, scratch, rows, out, s, true);
+    return dispatch_dp4a(m, scratch, rows, out, s, true, out128);
 }
 
 extern "C" int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,
                                float* out, void* stream) {
-    return tq_gemv_dp4a_f32_batch(m, x, m ? m->K : 0, 1, pre, had128, scratch, out, stream);
+    return tq_gemv_dp4a_f32_batch(m, x, m ? m->K : 0, 1, pre, had128, scratch, out, nullptr, stream);
 }
 
 extern "C" int tq_linear_dp4a_split(int K, int N) { return linear_split(K, N); }
@@ -721,18 +780,8 @@ extern "C" int tq_linear_dp4a(const tq_linear_args* a, void* stream) {
         (split > 1 && a->part == nullptr))
         return tq::fail(TQ_E_ARG, "tq_linear_dp4a: unsupported sides, layout or buffers");
     if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_linear_dp4a: needs sm_70");
-    // a counter slot per matrix, so linears on concurrent streams never share one
-    static std::unordered_map<const void*, int> slots;
-    static unsigned* counters = nullptr;
-    if (counters == nullptr) {
-        if (int e = tq::check(cudaGetSymbolAddress(reinterpret_cast<void**>(&counters), lin_counters), "tq_linear_dp4a")) return e;
-    }
-    auto it = slots.find(m.codes);
-    if (it == slots.end()) {
-        if (slots.size() >= size_t(LIN_SLOTS)) return tq::fail(TQ_E_ARG, "tq_linear_dp4a: out of counter slots");
-        it = slots.emplace(m.codes, int(slots.size())).first;
-    }
-    unsigned* cnt = counters + size_t(it->second) * LIN_COUNTERS;
+    unsigned* cnt = lin_slot(m.codes);
+    if (cnt == nullptr) return tq::fail(TQ_E_ARG, "tq_linear_dp4a: no counter slot");
     const int producers = a->in_block == 128 ? (m.K / 128 + WARPS - 1) / WARPS : m.K / a->in_block;
     const unsigned grid = producers + unsigned(m.N / 16) * split;
     const auto s = static_cast<cudaStream_t>(stream);
@@ -796,7 +845,8 @@ extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const fl
 }
 
 extern "C" int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const int32_t* pin,
-                                      const float* pre, int block, tq_q8_tile* scratch, float* out, void* stream) {
+                                      const float* pre, int block, tq_q8_tile* scratch, float* out,
+                                      const tq_dp4a_out128* out128, void* stream) {
     if (int e = tq::check_matrix(m, 32, "tq_gemv_dp4a_rht_batch")) return e;
     if (x == nullptr || scratch == nullptr || out == nullptr || m->block_scale == nullptr || m->tile_stride_k != 1 ||
         rows < 1 || rows > 8 || stride < m->K || (block != 1024 && block != 2048) || m->K % block)
@@ -812,5 +862,5 @@ extern "C" int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_
         rht_quantize<2048><<<grid, 1024, 0, s>>>(x, stride, pin, pre, scales, c, rows, scratch);
     }
     if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_rht_batch quantize launch")) return e;
-    return dispatch_dp4a(m, scratch, rows, out, s, true);
+    return dispatch_dp4a(m, scratch, rows, out, s, true, out128);
 }

@@ -98,13 +98,20 @@ typedef struct {
         uint32_t pad;
     } groups[4];
 } tq_q8_tile;
+// The 128-point output side done by the packed GEMV (the last of the eight launches' blocks of a 128-output block
+// rotates it): dst = post * c * H_128(out) per 128 outputs, out then holds the raw products.
+typedef struct {
+    const float* post;
+    float* dst;
+    float c;
+} tq_dp4a_out128;
 // Single f32 row, optionally with a fused 128-point Hadamard before q8_1 quantization. Scratch holds K/16 tiles.
 int tq_gemv_dp4a_f32(const tq_matrix* m, const float* x, const float* pre, int had128, tq_q8_tile* scratch,
                     float* out, void* stream);
 // Up to 8 f32 rows at stride floats. Scratch holds rows * K/16 tiles interleaved by activation row.
 #define TQ_HAS_GEMV_DP4A_F32_BATCH 1
 int tq_gemv_dp4a_f32_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const float* pre,
-                          int had128, tq_q8_tile* scratch, float* out, void* stream);
+                          int had128, tq_q8_tile* scratch, float* out, const tq_dp4a_out128* out128, void* stream);
 
 // One launch for a coded linear at one f32 column on Volta: the input side, the product and the output side.
 // dst = scatter_inv(post * c_out * H_out(y)), y = W^ x_rot, x_rot = had128(pre * x) / sqrt(128) (in_block 128) or
@@ -144,7 +151,8 @@ int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int
 // block of B = 1024 or 2048 inputs (pin null: no gather).
 #define TQ_HAS_GEMV_DP4A_RHT 1
 int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const int32_t* pin,
-                           const float* pre, int block, tq_q8_tile* scratch, float* out, void* stream);
+                           const float* pre, int block, tq_q8_tile* scratch, float* out,
+                           const tq_dp4a_out128* out128, void* stream);
 // the K split tq_linear_dp4a uses for this shape
 int tq_linear_dp4a_split(int K, int N);
 int tq_linear_dp4a(const tq_linear_args* a, void* stream);
