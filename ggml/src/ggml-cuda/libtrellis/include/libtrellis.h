@@ -153,6 +153,10 @@ int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int
 int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const int32_t* pin,
                            const float* pre, int block, tq_q8_tile* scratch, float* out,
                            const tq_dp4a_out128* out128, void* stream);
+// The packed product of q8 tiles some other kernel wrote (rows * K/16, interleaved by row; libtrellis-q8.cuh).
+#define TQ_HAS_GEMV_DP4A_Q8 1
+int tq_gemv_dp4a_q8(const tq_matrix* m, const tq_q8_tile* tiles, int rows, float* out, const tq_dp4a_out128* out128,
+                    void* stream);
 // the K split tq_linear_dp4a uses for this shape
 int tq_linear_dp4a_split(int K, int N);
 int tq_linear_dp4a(const tq_linear_args* a, void* stream);

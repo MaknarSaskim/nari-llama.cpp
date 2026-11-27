@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "common.cuh"
+#include "libtrellis-q8.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -267,32 +268,9 @@ __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_dp4a(tq_
 #endif
 }
 
-// A warp's 32 consecutive inputs (lane l: input 16 tile + l) as q8 tiles tile and tile + 1, rows apart per tile.
 __device__ __forceinline__ void quantize32(float value, int lane, int tile0, const __half* scales, int rows,
                                            tq_q8_tile* out) {
-    const int col = 16 * ((lane / 4) % 2) + 2 * (lane % 4);
-    {
-        const float amax = tq::warp_max(fabsf(value));
-        // Match the q8_1 quantizer in ggml-cuda, which is built with fast math.
-        const float d = amax * (1.f / 127.f);
-        const int q = amax == 0.f ? 0 : int(roundf(__fdividef(value, d)));
-        const int q0 = __shfl_sync(0xffffffffu, q, col);
-        const int q1 = __shfl_sync(0xffffffffu, q, col + 1);
-        const int q2 = __shfl_sync(0xffffffffu, q, col + 8);
-        const int q3 = __shfl_sync(0xffffffffu, q, col + 9);
-        if (lane < 8) {
-            const int tile = tile0 + lane / 4;
-            const int lo = __byte_perm(q0, q1, 0x0040);
-            const int hi = __byte_perm(q2, q3, 0x0040);
-            const float scale = __half2float(scales[tile]) * __half2float(__float2half(d));
-            const int act = __byte_perm(lo, hi, 0x5410);
-            auto& group = out[tile * rows].groups[lane % 4];
-            *reinterpret_cast<uint4*>(group.rep) = make_uint4(__byte_perm(act, 0, 0x0000), __byte_perm(act, 0, 0x1111),
-                                                              __byte_perm(act, 0, 0x2222), __byte_perm(act, 0, 0x3333));
-            *reinterpret_cast<uint4*>(&group.scale) =
-                make_uint4(__float_as_uint(scale * 0.25f), uint32_t(-504 * __dp4a(act, 0x01010101, 0)), uint32_t(act), 0);
-        }
-    }
+    tq_q8::quantize32(value, lane, tile0, scales, rows, out);
 }
 
 // Each warp quantizes one q8_1 block, or four blocks after a 128-point input rotation.
@@ -864,4 +842,13 @@ extern "C" int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_
     }
     if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_rht_batch quantize launch")) return e;
     return dispatch_dp4a(m, scratch, rows, out, s, true, out128);
+}
+
+extern "C" int tq_gemv_dp4a_q8(const tq_matrix* m, const tq_q8_tile* tiles, int rows, float* out,
+                               const tq_dp4a_out128* out128, void* stream) {
+    if (int e = tq::check_matrix(m, 32, "tq_gemv_dp4a_q8")) return e;
+    if (tiles == nullptr || out == nullptr || rows < 1 || rows > 8 || m->tile_stride_k != 1)
+        return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_q8: 1-8 rows, contiguous tiles and buffers");
+    if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_gemv_dp4a_q8: needs sm_70");
+    return dispatch_dp4a(m, tiles, rows, out, static_cast<cudaStream_t>(stream), true, out128);
 }

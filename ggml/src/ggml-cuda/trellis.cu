@@ -25,6 +25,7 @@ bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc) {
 #ifdef GGML_CUDA_TRELLIS
 #ifdef TQ_HAS_GEMV_DP4A
 #include "quantize.cuh"
+#include "libtrellis-q8.cuh"
 
 #include <unordered_map>
 #endif
@@ -357,13 +358,15 @@ static bool trellis_volta_linear(ggml_backend_cuda_context & ctx, const trellis_
 #endif
 
 // xin (or null): the input with its gather and input side already applied (K floats per row, no pre left)
-static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o, float * dst, const float * xin = nullptr) {
+// q8in (or null): the input already as the packed GEMV's q8 tiles (xin's role, quantized)
+static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o, float * dst, const float * xin = nullptr,
+                          const tq_q8_tile * q8in = nullptr) {
     cudaStream_t stream = ctx.stream();
     const int K = o.K, N = o.N, rows = o.T;
     const float * x = xin != nullptr ? xin : static_cast<const float *>(o.x->data);
     int64_t xs = xin != nullptr ? K : o.x->nb[1] / sizeof(float);
     const float * pre = xin != nullptr ? nullptr : static_cast<const float *>(o.pre->data);
-    const bool side = xin == nullptr;  // the gather and the input side are still to do
+    const bool side = xin == nullptr && q8in == nullptr;  // the gather and the input side are still to do
     const float * post = static_cast<const float *>(o.post->data);
     const tq_matrix m = o.matrix();
     constexpr int gemv_rows = 8;
@@ -425,6 +428,12 @@ static void trellis_volta(ggml_backend_cuda_context & ctx, const trellis_op & o,
         rawbuf.alloc(size_t(N) * rows);
         gy = rawbuf.ptr;
     }
+#ifdef TQ_HAS_GEMV_DP4A_Q8
+    if (q8in != nullptr) {
+        GGML_ASSERT(packed);
+        TRELLIS_CHECK(tq_gemv_dp4a_q8(&m, q8in, rows, gy, gside, stream));
+    } else
+#endif
 #ifdef TQ_HAS_GEMV_DP4A_RHT
     if (rht_q8) {
         ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(K / 16) * rows);
@@ -801,11 +810,13 @@ static __device__ __forceinline__ void trellis_smem_stages(float * s0, float * s
 }
 
 // one CTA of b / (32 E) warps per (block of b, column)
+// q8 (or null): down's input as its packed GEMV's q8 tiles (scales: down's), in place of the floats xd
 template <int E>
 static __global__ void trellis_swiglu_rht(const float * __restrict__ g, const float * __restrict__ u,
                                           float * __restrict__ xd, int n, int b, float c,
                                           const float * __restrict__ post_g, const float * __restrict__ post_u,
-                                          const float * __restrict__ pre_d) {
+                                          const float * __restrict__ pre_d, tq_q8_tile * q8 = nullptr,
+                                          const half * scales = nullptr) {
     extern __shared__ float s[];
     float * sg = s;
     float * su = s + b;
@@ -842,6 +853,13 @@ static __global__ void trellis_swiglu_rht(const float * __restrict__ g, const fl
         sg[32 * E * warp + lane + 32 * e] = vg[e];
     }
     trellis_smem_stages(sg, nullptr, b, 32 * E);
+    if (q8 != nullptr) {
+        // a warp holds 32 consecutive entries per step, as tq_gemv_dp4a's quantize does
+        for (int i = threadIdx.x; i < b; i += blockDim.x) {
+            tq_q8::quantize32(sg[i] * c, lane, (k0 + i - lane) / 16, scales, (int) gridDim.y, q8 + t);
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < b; i += blockDim.x) {
         xd[t * n + k0 + i] = sg[i] * c;
     }
@@ -895,8 +913,23 @@ void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor
     cudaStream_t stream = ctx.stream();
     const int blk = og.rows_block, n = og.N;
     const int64_t T = og.T;
-    ggml_cuda_pool_alloc<float> xd(ctx.pool(), (size_t) n * T);
     trellis_group(ctx, nodes, 2, false);  // the raw products into gate's and up's dst
+#if defined(TQ_HAS_GEMV_DP4A_Q8)
+    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA && T <= 8 && !trellis_trial("no-chain-q8")) {
+        // the chain kernel writes down's q8 tiles: no float input and no quantize launch
+        const tq_matrix md = od.matrix();
+        ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), (size_t) (n / 16) * T);
+        const float c = (float) std::pow((double) blk, -0.5);
+        trellis_swiglu_rht<4><<<dim3(n / blk, (unsigned) T), blk / 4, 2 * blk * sizeof(float), stream>>>(
+            (const float *) glu->src[0]->data, (const float *) glu->src[1]->data, nullptr, n, blk, c,
+            (const float *) og.post->data, (const float *) ou.post->data, (const float *) od.pre->data, q8.ptr,
+            (const half *) md.block_scale);
+        CUDA_CHECK(cudaGetLastError());
+        trellis_volta(ctx, od, (float *) down->data, nullptr, q8.ptr);
+        return;
+    }
+#endif
+    ggml_cuda_pool_alloc<float> xd(ctx.pool(), (size_t) n * T);
     const float c = (float) std::pow((double) blk, -0.5);
     constexpr int E = 4;  // 256-4096 entries: 2-32 warps
     trellis_swiglu_rht<E><<<dim3(n / blk, (unsigned) T), blk / E, 2 * blk * sizeof(float), stream>>>(
