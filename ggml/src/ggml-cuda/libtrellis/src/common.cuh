@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "libtrellis.h"
+#include "libtrellis-q8.cuh"
 
 namespace tq {
 
@@ -202,21 +203,7 @@ __device__ __forceinline__ float warp_max(float m) {
     return m;
 }
 
-// The unnormalized 128-point Walsh-Hadamard of one 128-block held by a warp: lane l holds entries l, l + 32, l + 64,
-// l + 96 in v[0..3]. Bits 0-4 by shuffle, bits 5-6 in registers.
-__device__ __forceinline__ void hadamard128(float (&v)[4], int lane) {
-#pragma unroll
-    for (int h = 1; h < 32; h *= 2) {
-        const bool hi = lane & h;
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            const float o = __shfl_xor_sync(0xffffffffu, v[m], h);
-            v[m] = hi ? o - v[m] : v[m] + o;
-        }
-    }
-    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];  // h = 32
-    v[0] = a + c, v[1] = b + d, v[2] = a - c, v[3] = b - d;                          // h = 64
-}
+using tq_q8::hadamard128;
 
 // The butterflies of one row's block of B entries (256-4096) by a CTA of THREADS threads, each holding B / THREADS
 // entries: stages h < 32 by shuffles, the next ones up to h = 512 by shuffles again after a transpose in shared memory

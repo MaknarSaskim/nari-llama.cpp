@@ -916,6 +916,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+#ifdef GGML_CUDA_TRELLIS
+    if (trellis_norm_q8_count != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(trellis_norm_q8_count));
+    }
+#endif
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -4418,16 +4424,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 3;
     }
 
+    const int trellis_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     // measured for single-token decode of models with coded linears only, so not enabled for other graphs yet
     if (node->op == GGML_OP_ADD && cuda_ctx->graph_has_trellis_op && ggml_nrows(node) == 1 &&
             cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i)) {
+        const int next = i + 3;
+        if (trellis_cc == GGML_CUDA_CC_VOLTA && next < cgraph->n_nodes &&
+            !ggml_cuda_trellis_trial("no-group") && !ggml_cuda_trellis_trial("no-norm-q8")) {
+            const int n = ggml_cuda_trellis_group_size(cgraph, next);
+            if (n > 1) {
+                const bool mlp_chain = ggml_cuda_trellis_mlp_chain(cgraph, next) == 4;
+                int outputs[TRELLIS_GROUP_MAX];
+                for (int j = 0; j < n; ++j) {
+                    outputs[j] = next + j;
+                }
+                if ((mlp_chain || ggml_cuda_check_fusion_memory_ranges(cgraph, next, n, outputs, n)) &&
+                    ggml_cuda_trellis_norm_group(*cuda_ctx, cgraph, i, n, mlp_chain)) {
+                    return 2 + (mlp_chain ? 4 : n);
+                }
+            }
+        }
         ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
 
     // trellis fork: an MLP's up/gate, swiglu and down as one chain; consecutive coded linears of one x as an input group
     // Volta: decode and draft batches only (the packed dp4a products), prefill keeps its staged F16 GEMMs
-    const int trellis_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     if (node->op == GGML_OP_TRELLIS && cuda_ctx->stream_context().concurrent_events.empty() &&
             (trellis_cc >= GGML_CUDA_CC_AMPERE ||
              (trellis_cc == GGML_CUDA_CC_VOLTA && ggml_nrows(node->src[1]) <= 8 && !ggml_cuda_trellis_trial("no-group")))) {
@@ -5539,6 +5561,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             break;
         }
     }
+
+#ifdef TQ_HAS_GEMV_DP4A_GROUP_Q8
+    // Initialize the main stream's counter before graph capture.
+    if (!cuda_ctx->trellis_norm_q8_count && cuda_ctx->graph_has_trellis_op &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VOLTA &&
+        !ggml_cuda_trellis_trial("no-norm-q8") && !ggml_cuda_trellis_trial("no-group")) {
+        GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
+        CUDA_CHECK(cudaMalloc(&cuda_ctx->trellis_norm_q8_count, sizeof(unsigned)));
+        CUDA_CHECK(cudaMemsetAsync(cuda_ctx->trellis_norm_q8_count, 0, sizeof(unsigned), cuda_ctx->stream()));
+    }
+#endif
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

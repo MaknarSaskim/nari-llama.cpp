@@ -25,6 +25,7 @@ bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc) {
 #ifdef GGML_CUDA_TRELLIS
 #ifdef TQ_HAS_GEMV_DP4A
 #include "quantize.cuh"
+#include "norm.cuh"
 #include "libtrellis-q8.cuh"
 
 #include <unordered_map>
@@ -639,8 +640,55 @@ int ggml_cuda_trellis_group_size(const ggml_cgraph * cgraph, int i) {
     return n;
 }
 
+#ifdef TQ_HAS_GEMV_DP4A_GROUP_Q8
+bool ggml_cuda_trellis_norm_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int n, bool mlp_chain) {
+    ggml_tensor * add = cgraph->nodes[i];
+    ggml_tensor * mul = cgraph->nodes[i + 2];
+    norm_q8_set set = {};
+    set.n = n;
+    const int64_t K = mul->ne[0];
+    if (K > 16384 || K % 128 != 0) {
+        return false;
+    }
+    // These two Trellis inputs are read in the same kernel that writes ADD and MUL.
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    for (int j = 0; j < n; ++j) {
+        const ggml_tensor * t = cgraph->nodes[i + 3 + j];
+        const trellis_op o(t);
+        const tq_matrix m = o.matrix();
+        if (o.x != mul || o.T != 1 || !o.in_fused() || m.block_scale == nullptr || m.tile_stride_k != 1 ||
+            o.K != K || overlap(o.pre, add) || overlap(o.pre, mul) ||
+            overlap(o.s16, add) || overlap(o.s16, mul)) {
+            return false;
+        }
+        set.pre[j] = (const float *) o.pre->data;
+        set.scales[j] = (const half *) m.block_scale;
+    }
+    ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(n) * (K / 16));
+    for (int j = 0; j < n; ++j) {
+        set.out[j] = q8.ptr + size_t(j) * (K / 16);
+    }
+    // Each member consumes MUL once via its activation input. Preserve any other uses and graph outputs.
+    const bool store_dst = !ggml_node_has_n_uses(cgraph, i + 2, n);
+    if (!ggml_cuda_op_add_rms_norm_q8(ctx, add, cgraph->nodes[i + 1], mul, set, store_dst)) {
+        return false;
+    }
+    if (mlp_chain) {
+        ggml_cuda_op_trellis_mlp_chain(ctx, cgraph->nodes + i + 3, q8.ptr);
+    } else {
+        ggml_cuda_op_trellis_group(ctx, cgraph->nodes + i + 3, n, q8.ptr);
+    }
+    return true;
+}
+#endif
+
 // the group's products; with sides, then each member's output side and its gather (else the raw products in each dst)
-static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n, bool sides) {
+static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n, bool sides,
+                          [[maybe_unused]] tq_q8_tile * pre_q8) {
     GGML_ASSERT(n >= 1 && n <= TRELLIS_GROUP_MAX);
     cudaStream_t stream = ctx.stream();
     const ggml_tensor * x = nodes[0]->src[1];
@@ -688,9 +736,16 @@ static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             const trellis_op o(nodes[i]);
             mb[i] = {ms[i], pre[i], o.rows_kind == 0 ? (const float *) o.post->data : nullptr, (float *) outs[i]};
         }
-        ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(n) * T * (ms[0].K / 16));
-        TRELLIS_CHECK(tq_gemv_dp4a_group(n, mb, (const float *) x->data, xs, (int) T, (flags[0] & TQ_HAD128_IN) != 0,
-                                         q8.ptr, stream));
+        const bool had128 = (flags[0] & TQ_HAD128_IN) != 0;
+#ifdef TQ_HAS_GEMV_DP4A_GROUP_Q8
+        if (pre_q8) {
+            TRELLIS_CHECK(tq_gemv_dp4a_group_q8(n, mb, (int) T, had128, pre_q8, stream));
+        } else
+#endif
+        {
+            ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool(), size_t(n) * T * (ms[0].K / 16));
+            TRELLIS_CHECK(tq_gemv_dp4a_group(n, mb, (const float *) x->data, xs, (int) T, had128, q8.ptr, stream));
+        }
     } else
 #endif
     {
@@ -752,8 +807,8 @@ static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     }
 }
 
-void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) {
-    trellis_group(ctx, nodes, n, true);
+void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n, tq_q8_tile * pre_q8) {
+    trellis_group(ctx, nodes, n, true, pre_q8);
 }
 
 // ---- the MLP chain: up and gate (an input group), swiglu(gate, up), down ------------------------------------------
@@ -906,14 +961,14 @@ int ggml_cuda_trellis_mlp_chain(const ggml_cgraph * cgraph, int i) {
     return 4;
 }
 
-void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes) {
+void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, tq_q8_tile * pre_q8) {
     const ggml_tensor * glu = nodes[2];
     ggml_tensor * down = nodes[3];
     const trellis_op og(glu->src[0]), ou(glu->src[1]), od(down);
     cudaStream_t stream = ctx.stream();
     const int blk = og.rows_block, n = og.N;
     const int64_t T = og.T;
-    trellis_group(ctx, nodes, 2, false);  // the raw products into gate's and up's dst
+    trellis_group(ctx, nodes, 2, false, pre_q8);  // the raw products into gate's and up's dst
 #if defined(TQ_HAS_GEMV_DP4A_Q8)
     if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA && T <= 8 && !trellis_trial("no-chain-q8")) {
         // the chain kernel writes down's q8 tiles: no float input and no quantize launch
@@ -971,10 +1026,11 @@ int ggml_cuda_trellis_group_size(const ggml_cgraph * cgraph, int i) {
     return 1;
 }
 
-void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) {
+void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n, tq_q8_tile * pre_q8) {
     GGML_UNUSED(ctx);
     GGML_UNUSED(nodes);
     GGML_UNUSED(n);
+    GGML_UNUSED(pre_q8);
     GGML_ABORT("trellis: this build has no libtrellis");
 }
 
@@ -984,10 +1040,21 @@ int ggml_cuda_trellis_mlp_chain(const ggml_cgraph * cgraph, int i) {
     return 0;
 }
 
-void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes) {
+void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, tq_q8_tile * pre_q8) {
     GGML_UNUSED(ctx);
     GGML_UNUSED(nodes);
+    GGML_UNUSED(pre_q8);
     GGML_ABORT("trellis: this build has no libtrellis");
 }
 
+#endif
+#ifndef TQ_HAS_GEMV_DP4A_GROUP_Q8
+bool ggml_cuda_trellis_norm_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int n, bool mlp_chain) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(i);
+    GGML_UNUSED(n);
+    GGML_UNUSED(mlp_chain);
+    return false;
+}
 #endif

@@ -776,9 +776,10 @@ extern "C" int tq_linear_dp4a(const tq_linear_args* a, void* stream) {
     return tq::check(cudaGetLastError(), "tq_linear_dp4a launch");
 }
 
-extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows,
-                                  int had128, tq_q8_tile* scratch, void* stream) {
-    if (n < 1 || n > GROUP_MAX || members == nullptr || x == nullptr || scratch == nullptr || rows < 1 || rows > 8)
+static int gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows,
+                           int had128, tq_q8_tile* scratch, bool quantized, void* stream) {
+    if (n < 1 || n > GROUP_MAX || members == nullptr || (x == nullptr && !quantized) || scratch == nullptr || rows < 1 ||
+        rows > 8)
         return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_group: 1-8 members and 1-8 rows with buffers required");
     const int K = members[0].m.K;
     QuantGroup qg = {};
@@ -804,12 +805,14 @@ extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const fl
     if (tq::device_cc() != 70) return tq::fail(TQ_E_ARCH, "tq_gemv_dp4a_group: needs sm_70");
     const auto s = static_cast<cudaStream_t>(stream);
     constexpr int threads = 128;
-    if (had128) {
-        quantize_group<true><<<dim3((K / 128 + 3) / 4, rows, n), threads, 0, s>>>(x, stride, qg, K, rows);
-    } else {
-        quantize_group<false><<<dim3((K / 32 + 3) / 4, rows, n), threads, 0, s>>>(x, stride, qg, K, rows);
+    if (!quantized) {
+        if (had128) {
+            quantize_group<true><<<dim3((K / 128 + 3) / 4, rows, n), threads, 0, s>>>(x, stride, qg, K, rows);
+        } else {
+            quantize_group<false><<<dim3((K / 32 + 3) / 4, rows, n), threads, 0, s>>>(x, stride, qg, K, rows);
+        }
+        if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_group quantize launch")) return e;
     }
-    if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_group quantize launch")) return e;
     switch (rows) {
         case 1: gemv_packed_group<1><<<tiles, WARPS * 32, 0, s>>>(pg); break;
         case 2: gemv_packed_group<2><<<tiles, WARPS * 32, 0, s>>>(pg); break;
@@ -821,6 +824,16 @@ extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const fl
         default: gemv_packed_group<8><<<tiles, WARPS * 32, 0, s>>>(pg); break;
     }
     return tq::check(cudaGetLastError(), "tq_gemv_dp4a_group launch");
+}
+
+extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows,
+                                 int had128, tq_q8_tile* scratch, void* stream) {
+    return gemv_dp4a_group(n, members, x, stride, rows, had128, scratch, false, stream);
+}
+
+extern "C" int tq_gemv_dp4a_group_q8(int n, const tq_dp4a_member* members, int rows, int had128, tq_q8_tile* q8,
+                                    void* stream) {
+    return gemv_dp4a_group(n, members, nullptr, 0, rows, had128, q8, true, stream);
 }
 
 extern "C" int tq_gemv_dp4a_rht_batch(const tq_matrix* m, const float* x, int64_t stride, int rows, const int32_t* pin,

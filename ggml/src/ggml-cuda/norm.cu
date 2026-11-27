@@ -937,3 +937,185 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+#ifdef TQ_HAS_GEMV_DP4A_GROUP_Q8
+#include "libtrellis-q8.cuh"
+#include <cuda/atomic>
+
+// A smaller CTA evaluates the same 1024 logical lanes and two warp-reduction levels as rms_norm_f32.
+template <int threads, int vpt, int fixed_cols, bool alias>
+static __global__ void __launch_bounds__(threads) add_rms_norm_q8(
+        const float4 * x, const float4 * pre_add, float4 * add_dst, const float * mul, float * dst,
+        const int cols, const float eps, unsigned * read_count, const __grid_constant__ norm_q8_set set) {
+    constexpr int logical_threads = 1024;
+    constexpr int warps = threads / WARP_SIZE;
+    constexpr int batches = logical_threads / threads;
+    __shared__ float sums[logical_threads / WARP_SIZE];
+    __shared__ bool write_row;
+    const int ncols = fixed_cols ? fixed_cols : cols;
+    const int ncols4 = ncols / 4;
+    const int tid = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int groups = ncols / 128;
+    const int job = blockIdx.x * warps + warp;
+    const int member = job / groups;
+    const int base = (job - member * groups) * 128;
+
+    float4 xs[vpt][batches];
+    float partial[batches] = {};
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+#pragma unroll
+        for (int b = 0; b < batches; ++b) {
+            const int i = tid + b * threads + k * logical_threads;
+            if (i < ncols4) {
+                const float4 a = x[i], z = pre_add[i];
+                const float4 v = make_float4(a.x + z.x, a.y + z.y, a.z + z.z, a.w + z.w);
+                xs[k][b] = v;
+                const float xy = fmaf(v.x, v.x, v.y * v.y);
+                const float xyz = fmaf(v.z, v.z, xy);
+                partial[b] += fmaf(v.w, v.w, xyz);
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < batches; ++b) {
+        const float sum = warp_reduce_sum(partial[b]);
+        if (lane == 0) {
+            sums[b * warps + warp] = sum;
+        }
+    }
+
+    // Load the tile this warp will quantize before any CTA can overwrite an aliased input.
+    float v[4];
+    if (member < set.n) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = base + lane + WARP_SIZE * j;
+            v[j] = reinterpret_cast<const float *>(x)[i] + reinterpret_cast<const float *>(pre_add)[i];
+        }
+    }
+    __syncthreads();
+    if constexpr (alias) {
+        // The last CTA acquires all readers' releases. Each reader's intra-CTA barrier orders its input loads.
+        if (tid == 0) {
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(*read_count);
+            const bool last = count.fetch_add(1, cuda::memory_order_acq_rel) == gridDim.x - 1;
+            if (last) {
+                // The next launch using this counter is ordered on the same stream.
+                count.store(0, cuda::memory_order_relaxed);
+            }
+            write_row = last;
+        }
+    }
+
+    const float scale = rsqrtf(warp_reduce_sum(sums[lane]) / ncols + eps);
+    if (member < set.n) {
+        const float * pre = set.pre[member];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = base + lane + WARP_SIZE * j;
+            const float norm = (scale * v[j]) * mul[i];
+            if constexpr (!alias) {
+                // Each slice has one writer, even when several members quantize it.
+                if (member == 0) {
+                    reinterpret_cast<float *>(add_dst)[i] = v[j];
+                    if (dst) {
+                        dst[i] = norm;
+                    }
+                }
+            }
+            v[j] = norm * pre[i];
+        }
+    }
+
+    if constexpr (alias) {
+        __syncthreads();
+        if (write_row) {
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+#pragma unroll
+                for (int b = 0; b < batches; ++b) {
+                    const int i = tid + b * threads + k * logical_threads;
+                    if (i < ncols4) {
+                        const float4 a = xs[k][b];
+                        add_dst[i] = a;
+                        if (dst) {
+                            const float4 m = reinterpret_cast<const float4 *>(mul)[i];
+                            rms_norm_store4(dst, i, make_float4((scale * a.x) * m.x, (scale * a.y) * m.y,
+                                                              (scale * a.z) * m.z, (scale * a.w) * m.w));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (member < set.n) {
+        tq_q8::quantize128(v, base, lane, set.scales[member], 1, set.out[member]);
+    }
+}
+
+template <int threads, int vpt, int fixed_cols = 0>
+static void launch_add_rms_norm_q8(cudaStream_t stream, const float4 * x, const float4 * pre_add, float4 * add_dst,
+                                  const float * mul, float * dst, int cols, float eps, unsigned * read_count,
+                                  const norm_q8_set & set) {
+    constexpr int warps = threads / WARP_SIZE;
+    const int grid = (cols / 128 * set.n + warps - 1) / warps;
+    if (read_count) {
+        add_rms_norm_q8<threads, vpt, fixed_cols, true><<<grid, threads, 0, stream>>>(
+            x, pre_add, add_dst, mul, dst, cols, eps, read_count, set);
+    } else {
+        add_rms_norm_q8<threads, vpt, fixed_cols, false><<<grid, threads, 0, stream>>>(
+            x, pre_add, add_dst, mul, dst, cols, eps, nullptr, set);
+    }
+}
+
+bool ggml_cuda_op_add_rms_norm_q8(ggml_backend_cuda_context & ctx, ggml_tensor * add_tensor, ggml_tensor * rms,
+                                  ggml_tensor * mul_tensor, const norm_q8_set & set, bool store_dst) {
+    const ggml_tensor * x       = add_tensor->src[0];
+    const ggml_tensor * pre_add = add_tensor->src[1];
+    const ggml_tensor * mul_src = mul_tensor->src[0] == rms ? mul_tensor->src[1] : mul_tensor->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ x, pre_add, add_tensor, rms, mul_tensor }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add_tensor)) {
+            return false;
+        }
+    }
+    const int64_t ncols = x->ne[0];
+    // the shapes for which rms_norm_f32_dispatch takes rms_norm_f32<1024, 4, vec>
+    const bool vec = ncols % 4 == 0 && ncols / 4 > 1024 && ncols / 4 <= 4096 && ncols % 128 == 0 &&
+                     ggml_nrows(x) == 1 && mul_src->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_src) &&
+                     ggml_nelements(mul_src) == ncols && ggml_cuda_is_aligned(x, 16) &&
+                     ggml_cuda_is_aligned(mul_src, 16) && ((uintptr_t) pre_add->data % 16) == 0 &&
+                     ((uintptr_t) add_tensor->data % 16) == 0 && ((uintptr_t) mul_tensor->data % 16) == 0;
+    if (!vec || set.n < 1 || set.n > 8 || eps < 0.0f) {
+        return false;
+    }
+    const auto * x_data = static_cast<const float4 *>(x->data);
+    const auto * pre_data = static_cast<const float4 *>(pre_add->data);
+    auto * add_data = static_cast<float4 *>(add_tensor->data);
+    const auto * weight = static_cast<const float *>(mul_src->data);
+    auto * dst = store_dst ? static_cast<float *>(mul_tensor->data) : nullptr;
+    const bool alias = add_tensor->data == x->data || add_tensor->data == pre_add->data ||
+                       (dst && (mul_tensor->data == x->data || mul_tensor->data == pre_add->data));
+    unsigned * read_count = alias ? ctx.trellis_norm_q8_count : nullptr;
+    if (alias && (!read_count || ctx.curr_stream_no != 0)) {
+        return false;
+    }
+    if (ncols == 5120) {
+        launch_add_rms_norm_q8<512, 2, 5120>(ctx.stream(), x_data, pre_data, add_data, weight, dst,
+                                            ncols, eps, read_count, set);
+    } else if (ncols <= 8192) {
+        launch_add_rms_norm_q8<512, 2>(ctx.stream(), x_data, pre_data, add_data, weight, dst,
+                                      ncols, eps, read_count, set);
+    } else {
+        launch_add_rms_norm_q8<512, 4>(ctx.stream(), x_data, pre_data, add_data, weight, dst,
+                                      ncols, eps, read_count, set);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif

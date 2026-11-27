@@ -10,6 +10,8 @@ bool ggml_cuda_trellis_supported(const ggml_tensor * op, int cc = GGML_CUDA_CC_A
 bool ggml_cuda_trellis_get_rows_supported(const ggml_tensor * op, int cc);
 void ggml_cuda_op_trellis_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+struct tq_q8_tile;
+
 static const int TRELLIS_GROUP_MAX = 8; // tq_gemv_group's members
 
 // An input group: nodes[i], nodes[i + 1], ... are coded linears of the same x at up to 64 columns (attention's q/k/v,
@@ -19,7 +21,7 @@ int ggml_cuda_trellis_group_size(const ggml_cgraph * cgraph, int i);
 
 // The members of an input group as one tq_gemv_group call (one activation pass, one GEMV launch per code width),
 // then each member's output side and gather: the same bytes as ggml_cuda_op_trellis on each.
-void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n);
+void ggml_cuda_op_trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n, tq_q8_tile * pre_q8 = nullptr);
 
 // The MLP chain: nodes[i], nodes[i + 1] an input group of up and gate, nodes[i + 2] swiglu(gate, up), nodes[i + 3]
 // down reading it, with up's and gate's output sides and down's input side rht<b> of one b (256-4096), the three
@@ -30,4 +32,6 @@ bool ggml_cuda_trellis_trial(const char * name);
 
 // The chain: the group's raw products, then the two output rotations, the swiglu and down's input rotation as one
 // kernel, then down's product. The same bytes as the four nodes one by one; the swiglu node's dst is not written.
-void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes);
+void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, tq_q8_tile * pre_q8 = nullptr);
+// Volta decode: add + rms_norm + mul (nodes i..i + 2) and the group or MLP chain that follows.
+bool ggml_cuda_trellis_norm_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int n, bool mlp_chain);

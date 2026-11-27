@@ -1419,6 +1419,11 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
+#ifdef GGML_CUDA_TRELLIS
+    // Used only by the serial Trellis decode fusion on this context's main stream.
+    unsigned * trellis_norm_q8_count = nullptr;
+#endif
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

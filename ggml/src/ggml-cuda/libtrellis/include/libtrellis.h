@@ -89,7 +89,7 @@ int tq_gemv_dp4a(const tq_matrix* m, const void* x, int rows, float* out, void* 
 // Each group holds its four q8_1 bytes each replicated over a word, the folded fp32 scale (times 1/4),
 // -504 times the byte sum (the GEMV then dots the masked decode products with the bytes directly) and the four bytes
 // as one word (for products at several rows, which decode the weights once).
-typedef struct {
+typedef struct tq_q8_tile {
     struct {
         uint32_t rep[4];
         float scale;
@@ -147,6 +147,10 @@ typedef struct {
 } tq_dp4a_member;
 int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows, int had128,
                        tq_q8_tile* scratch, void* stream);
+
+// Use caller-produced tiles with the same layout as the group's quantizer.
+#define TQ_HAS_GEMV_DP4A_GROUP_Q8 1
+int tq_gemv_dp4a_group_q8(int n, const tq_dp4a_member* members, int rows, int had128, tq_q8_tile* q8, void* stream);
 // tq_gemv_dp4a_f32_batch with a blockwise input side in the quantize launch: x_rot = c * H_B(pre * x[pin]) per
 // block of B = 1024 or 2048 inputs (pin null: no gather).
 #define TQ_HAS_GEMV_DP4A_RHT 1
