@@ -1,0 +1,116 @@
+# V100 notes: design, checks and dead ends
+
+This page explains the Volta work in this fork: what the kernels do, how correctness was checked, how speed was
+measured and what did not work. Read the AI disclosure in the [README](../../README.md) first. These notes were
+written by the same AI agents from their work logs.
+
+## Where the time goes
+
+Before this work, one decode token of Qwen3.8-27B NariQ 3.0 bpw cost 2,827 CUDA kernels and 31.9 ms of GPU time. Now
+it costs about 1,150 kernels and about 28 ms.
+
+- **Matrix-vector products (GEMV), about 22 ms.** Each weight is a trellis code that must be decoded with integer
+  operations before use. Nsight Compute shows these kernels limited by instruction issue (issue slots 78–79% at the
+  start, IPC 3.2), with DRAM at 34–46% of peak. They are not limited by memory bandwidth.
+- **The rest, about 6 ms.** These were mostly kernels of 3–5 µs each: rotations, quantization, norms and the Gated
+  DeltaNet small operations. Each one is a short chain of memory latencies. Removing kernels, not speeding them up,
+  is what helped.
+
+## Kernel design
+
+- **dp4a GEMV** (`ggml/src/ggml-cuda/libtrellis/src/gemv-dp4a.cu`).
+  - Each warp decodes a weight tile to int8 in registers and multiplies it with `__dp4a` against 8-bit activations.
+  - The activations are packed per group of 16 inputs as 128-byte tiles, which hold the bytes, the scale and the
+    bias.
+  - From 2 rows up, the weights are decoded once and reused for every row: MTP draft and verify batches are 2 to 4
+    rows.
+  - A row's scale and bytes come in one 16-byte load.
+- **Input side.** The coded layers need an input permutation, a Hadamard rotation (128, 1024 or 2048 points) and the
+  8-bit quantization. On Volta these run in one launch.
+- **Groups.** Matrices with the same input form a group, with one quantization and one GEMV launch. The groups are
+  DeltaNet qkv, gate, alpha and beta; attention q, k, v and gate; and MLP gate and up. The MLP runs as a chain: the
+  gate and up output sides, `swiglu` and the down product's input side are fused, and the down input is written
+  directly as q8 tiles.
+- **Small matrices.** The 48- and 1024-output matrices used to run on 3 or 64 blocks. Up to N = 2048, a single launch
+  does the input side, a split-K product and the output side, using a counter so the last block finishes the work.
+  For larger N, handing off work between blocks costs 15–40 µs per launch, so they keep separate launches.
+- **Output side.** The 128-point output rotation runs in the tail of the GEMV.
+- **ggml fusions** (`ggml/src/ggml-cuda/ggml-cuda.cu`, single sequence and single token only).
+  - `add` + `rms_norm` + `mul` + the quantization of the next group, across several blocks. The normalized tensor has
+    no other reader, so it is not written. The residual sum is written by the last block.
+  - Gated DeltaNet: the q/k norms with scale, softplus and sigmoid of the gates in one launch, and the gated output
+    norm with `silu(z)` in another.
+  - The DeltaNet convolution state update (concat and copy) in one launch.
+- **Prompt processing** (9 rows or more). The weights are decoded to F16 in slabs of up to 128 MiB, and cuBLAS runs
+  with F32 accumulation. The input Hadamard is fused into the F16 staging. On this card cuBLAS runs at about
+  91 TFLOPS and prompt processing is limited by the 200 W power cap.
+- **Embeddings.** Coded embedding rows are decoded on the GPU, one warp per row.
+- **MTP head sharing.** When the optional MTP embedding and head weights are missing, the MTP graph uses the trunk's
+  coded embedding lookup and output head. The graft script then only copies the 15 tensors of block 64 (348 MB).
+
+## Correctness
+
+- **Unit tests.** `test-trellis` covers CPU and Volta: TRL1–6, strides, batches of 1 to 9 rows and a 35-row GEMM.
+  `test-trellis-metadata` covers the MTP case with a coded embedding and a shared head.
+- **Against the CPU.** The CPU TRELLIS path is upstream's reference. The GPU path was compared with it at the start
+  of the work.
+  - GEMV normalized error: 0.644% max, 0.542% mean. GEMM: 0.031% max, 0.029% mean.
+  - Greedy decode of 16 tokens gives the same token IDs as the CPU. Logit difference: 0.107 max absolute, 0.012 mean
+    absolute.
+- **Bit identity.** Every later optimization had to give logits bit-identical to that GPU reference (20 logit vectors
+  from a prompt and 16 greedy tokens, `test-trellis-model`). That way speed and quality are measured separately.
+  - One exception: an intermediate split-K version changed the order of sums (same tokens, max logit difference
+    0.19). That path is no longer used.
+- **Perplexity**, WikiText-2 raw test, 512-token chunks, 40 chunks, KV q8_0. 3.0 bpw: 6.182. 2.5 bpw: 6.726.
+  On the first 2 chunks of the 2.5 bpw file, GPU 6.8519 vs CPU 6.8510.
+- **MTP.** Answers and accepted-draft counts on the two test prompts stay the same across optimizations.
+
+The reference is our own GPU build, checked against upstream's CPU path, on one card. These checks do not prove the
+kernels correct for shapes or models not tested here.
+
+## How speed was measured
+
+- `llama-bench`, 3 repetitions. MTP was measured in process (no HTTP) on two fixed prompts, one asking for code and
+  one for prose, with 256 generated tokens each, greedy sampling and reasoning off.
+- **A/B tests interleave** the two variants on the same binary (with a runtime switch), 3 repetitions each, 4 rounds.
+  Running long series one after the other gave misleading results.
+- **The clock moves with temperature.** In decode the card draws about 60 W and runs at 1530 MHz when cool, and at
+  1395–1447 MHz at 65–74 °C, with no throttle reason reported. So the same build gives 33.7–35.3 tokens/s depending on
+  how warm the card is.
+  - In prompt processing the limit is the 200 W power cap.
+  - The card's thermal limits are 83 °C (max operating), 87 °C (hardware slowdown) and 90 °C (shutdown). Our runs
+    stayed below them.
+- Each change was profiled with Nsight Systems: kernel count and GPU time per token.
+
+## What did not work
+
+All were measured, and every one was worse or within noise. The tg128 values are in tokens/s; the baseline at the time
+was 31–35.
+
+| Idea | Result |
+|---|---|
+| Split-K with atomics for decode | worse, down to 25 |
+| Software prefetch; L2 prefetch 2, 4 or 8 steps ahead | 27.7; 32.4–33.1 |
+| More blocks per SM (`minBlocks` 6 and 8), launch bounds 2 and 3 | 30.3 and 20.0; no change |
+| 16-warp blocks for small N; 10 or 12 warps for the 320-tile GEMVs | no change or worse; 34.8 (noise) and 33.7 |
+| Unroll 3 and 4 in the inner loop | 29.2 and 33.2 |
+| Double buffering in registers | 31.0, and 32.5 capped at 64 registers |
+| Shifts as `mul.hi`, to move work from the integer unit to the FMA unit | compiled to half-rate `IMAD.WIDE`, no gain |
+| One launch for large matrices too | loses 15–40 µs per launch in block hand-offs |
+| Replicated activation bytes for multi-row GEMV | MTP code 60 → 50; replaced by decode-once |
+| Single-block fused norm + quantize | 20 µs vs 9.3 µs for the multi-block version |
+| Prefill WMMA and other GEMM variants | slower prefill |
+| Prefill at 250 W instead of 200 W | no gain: the card reached 78–79 °C and slowed down |
+| MTP draft head limited to the first N vocabulary rows | no gain: the output head's permutation spreads token IDs over all row blocks, and prose acceptance drops |
+
+Two compiler lessons:
+- With an unsigned 32-bit tile index, `ptxas` recomputed the 64-bit address on every iteration: 34 → 28.8 tokens/s.
+  A 64-bit index lets the pointer advance.
+- 17 KB of static shared memory took L1 away from the activations.
+
+## What is left
+
+- The GEMVs run at 60–65% of the issue limit, at 40 warps per SM. Memory latency stops them. Every lever tried to hide
+  it costs more registers or instructions than it saves.
+- Remaining ggml fusions are worth about 1% each.
+- MTP decode is limited by the verify cost and by draft acceptance on prose (about 53%).

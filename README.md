@@ -1,98 +1,165 @@
-# nari-llama.cpp
+# nari-llama.cpp for Tesla V100 (sm_70)
 
-The Nari Labs fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs the NariQ trellis-coded
-[Qwen3.8-27B GGUFs](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) (3.0, 2.5 and 2.0 bits per weight). It adds
-the TRL1-TRL6 tensor types, the model loader, checkpoint conversion, CPU operations, CUDA kernels (vendored libtrellis)
-and experimental Metal kernels. Stock llama.cpp, Ollama and LM Studio cannot load these files.
+This is a fork of [nari-labs/nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp) that runs the NariQ
+trellis-coded [Qwen3.8-27B GGUFs](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) on the GPU of an NVIDIA
+Tesla V100.
 
-This branch is based on upstream b12431 (`a946eb5`). The current release is
-[`b12431-nariv0`](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0).
+Upstream NariQ CUDA kernels need compute capability 8.0 or newer. On a V100 (7.0) the coded matrix products fall back
+to the CPU, which gives about 0.7 tokens/s. This fork adds Volta kernels for them.
 
-## Quick start (Linux x86-64, NVIDIA GPU)
+On one V100-SXM2-16GB with the 3.0 bpw file, Qwen3.8-27B decodes at **35 tokens/s**, or 47–65 tokens/s with MTP
+speculative decoding. The whole model and a 32K context fit in the 16 GB.
+
+> [!IMPORTANT]
+> **This code was written by AI agents, not by a person.** I own this repository and I am not a programmer.
+> I directed the work and ran the tests on my own hardware. The CUDA and C++ code was written by AI coding agents:
+> [Claude Code](https://claude.com/claude-code) (Anthropic) planned and checked the work, and
+> [OpenAI Codex](https://openai.com/codex/) wrote much of the code under its direction. Each commit says which agent
+> wrote it.
+>
+> No human CUDA expert has reviewed this code. Correctness rests on the automated tests and the logit comparisons
+> described below, run on **one GPU**. Use it at your own risk. Issues and corrections are welcome, but support is
+> best effort.
+
+## What it does
+
+- Decodes the NariQ trellis weights in registers and multiplies them with int8 `dp4a` against 8-bit activations, for 1
+  to 8 rows (single-token decode and MTP draft or verify batches).
+- Runs the input and output rotations of the coded layers on the GPU, and fuses them with the quantization of the
+  activations.
+- Groups matrices that share an input, so the input is quantized once and one launch covers the group. The MLP
+  gate, up and down products run as a chain.
+- Fuses small ggml operations on the single-token decode path: add with `rms_norm` and the following quantization, and the
+  Gated DeltaNet gate and norm operations.
+- Uses F16 staging with cuBLAS for prompt processing (9 rows or more), with the input rotation fused into the staging.
+- Decodes coded embedding rows on the GPU.
+- Lets the MTP head share the trunk's coded embedding and output head, so grafting the MTP block adds only 348 MB. The
+  upstream NariQ files have no MTP block (see [MTP](#mtp-speculative-decoding)).
+
+Every change keeps the logits bit-identical to an earlier GPU reference build, so speed changes are measured apart
+from quality.
+
+## Hardware and software tested
+
+| Item | Value |
+|---|---|
+| GPU | **one** Tesla V100-SXM2-16GB on an SXM2-to-PCIe adapter board, VBIOS 88.00.4F.00.09 |
+| GPU power limit | 200 W (the card's default is 300 W) |
+| CPU | Intel Core i7-9700K, 8 threads used |
+| Driver, CUDA | 580.196.07, CUDA 12.8 |
+| Model | `Qwen3.8-27B-NariQ-3.0bpw.gguf` (sha256 `1eaad934…f8419`, as published), and the same file with the MTP block grafted |
+| Base | `nari-labs/nari-llama.cpp` tag `b12431-nariv0` (`9d5c990`) |
+
+**Not tested:** V100 32GB, V100 PCIe cards, SXM2 modules in their original servers (such as DGX-1), other Volta cards (Titan V, Quadro GV100), multi-GPU, Windows, and the 2.0 bpw
+file. The 2.5 bpw file ran in earlier rounds. These kernels only run on compute capability 7.0. Newer GPUs keep the
+upstream kernels.
+
+## Results
+
+All on the card above, `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`. Details, commands and caveats are in
+[docs/v100/BENCHMARKS.md](docs/v100/BENCHMARKS.md).
+
+| Test | tokens/s |
+|---|---:|
+| Decode, `tg128` | 35.2 |
+| Decode after 32K tokens of context, `tg128 @ d32768` | 24.4 |
+| Prompt processing: `pp512` · `pp1024` (`-ub 1024`) · `pp4096` (`-ub 1024`) | 875 · 956 · 923 |
+| MTP, 3 draft tokens, 256-token answers: code prompt · prose prompt | 65 · 47 |
+| Several sequences (`llama-batched-bench`, pp512 + tg128), total decode for 1 / 2 / 4 / 8 | 33 / 50 / 76 / 101 |
+| Upstream `b12431-nariv0` on the same card (CPU fallback, 2.5 bpw file): `tg128` · `pp512` | 0.67 · 7.5 |
+
+On this card the same build can measure up to 7% apart from one run to the next. See the benchmarks page.
+
+How far this is from the card's limit:
+- **Memory bandwidth:** about 10 GB of weights per token at about 830 GB/s would allow about 80 tokens/s.
+- **Instructions:** trellis decoding is bound by integer instruction issue. At 100% issue the estimate is about 65
+  tokens/s, including the other operations. The matrix kernels now run at 60–65% of issue.
+
+[docs/v100/NOTES.md](docs/v100/NOTES.md) explains the kernel design, how the work was measured, and what was tried
+and discarded.
+
+If your V100 has 32 GB, also look at engines written for that card, such as
+[NInfer](https://github.com/geoffwatts/ninfer-v100), which reports much higher speeds there with other quantizations.
+This fork is about the NariQ format and the 16 GB card.
+
+## Build
 
 ```sh
-curl -fsSLO https://github.com/nari-labs/nari-llama.cpp/releases/download/b12431-nariv0/run.sh
-bash run.sh 3.0   # or 2.5, 2.0
+git clone --branch v100 https://github.com/MaknarSaskim/nari-llama.cpp.git
+cd nari-llama.cpp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build -j
 ```
 
-`run.sh` downloads the release's binaries and the model files, checks their sha256, fits the context to free GPU memory
-and serves a chat page and an OpenAI-compatible API at http://127.0.0.1:8080. `bash run.sh --help` lists its options.
-It needs an NVIDIA driver of 570 or newer, glibc 2.34 or newer and libstdc++ with `GLIBCXX_3.4.30` (updated Ubuntu
-22.04 or Debian 12).
+`-DCMAKE_CUDA_ARCHITECTURES=70` builds for Volta only. Add other architectures if you need them.
+`LLAMA_USE_PREBUILT_UI=OFF` avoids the web UI assets step. There are no prebuilt binaries for this fork.
 
-## Prebuilt binaries
+## Run
 
-The [release page](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0) has the Linux x86-64 CUDA 12.8
-archives (programs and CUDA runtime), `run.sh` and a `SHA256SUMS` over all assets. Extract both archives into one
-folder, then:
+Download the 3.0 bpw file from [nari-labs/Qwen3.8-27B-NariQ-GGUF](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF)
+and check its sha256 against `SHA256SUMS` there. Then:
 
 ```sh
-./llama-server -m Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj Qwen3.8-27B-NariQ-mmproj-BF16.gguf \
-    -ngl 99 -c 131072 --jinja --port 8080 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
+./build/bin/llama-server -m Qwen3.8-27B-NariQ-3.0bpw.gguf -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 32768 \
+    --jinja --port 8080
 ```
 
-Pass `--port 8080` explicitly: this llama.cpp version's default port is 9931. The release also has Windows x86-64 CUDA
-archives and `run.ps1`. They are experimental: built and checked on the CPU, never run on a Windows GPU.
+### MTP speculative decoding
 
-## Docker
+The NariQ files have no MTP block. `scripts/graft-nariq-mtp.py` copies the MTP block of another Qwen3.8-27B GGUF into
+a NariQ file. It checks the architecture, tokenizer and block layout of both files first. It was tested with
+`Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` from
+[ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) (sha256
+`58fd8267…8c12f`):
 
 ```sh
-docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD:/models:ro" ghcr.io/nari-labs/nari-llama.cpp:b12431-nariv0 \
-    -m /models/Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj /models/Qwen3.8-27B-NariQ-mmproj-BF16.gguf \
-    --fit-target 2560 --host 0.0.0.0 --port 8080
+pip install ./gguf-py
+python3 scripts/graft-nariq-mtp.py Qwen3.8-27B-NariQ-3.0bpw.gguf Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf \
+    Qwen3.8-27B-NariQ-3.0bpw-MTP-shared.gguf
+sha256sum Qwen3.8-27B-NariQ-3.0bpw-MTP-shared.gguf
+# 921174803ceba18e6b28d9e328017dc845dff6725ae822e76653892522c21c9c (10,472,096,800 bytes)
+./build/bin/llama-server -m Qwen3.8-27B-NariQ-3.0bpw-MTP-shared.gguf -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
+    -c 32768 -b 2048 -ub 2048 -np 1 --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-n-ubatch 128 \
+    -ctkd q8_0 -ctvd q8_0 --jinja --port 8080
 ```
 
-This needs the NVIDIA Container Toolkit. `bash run.sh 3.0 --docker` does the same with the files it downloads.
+`-np 1` (one request at a time) is needed with MTP at this context size. With the server's default of 4 slots, the
+16 GB card runs out of memory.
 
-## Supported hardware
+The grafted MTP block comes from a different quantization of the same model. It drafts tokens and the NariQ trunk
+verifies every one, so the output is the trunk's. Draft acceptance on our two test prompts was 86% for code and 53%
+for prose.
 
-| Hardware | Status |
-| --- | --- |
-| NVIDIA, compute capability 8.0 or newer, Linux | Tested on RTX PRO 6000, H100, L4 and A10 with all three files; B200, A100 and L40S ran an earlier build. Native code for 8.6, 8.9, 9.0 and 12.0; other cards compile PTX on the first start (about 50 s). |
-| NVIDIA GeForce | Not tested yet. |
-| NVIDIA, Windows | Experimental; GPU execution untested. |
-| Apple Silicon (Metal) | Experimental, build from source; only an M3 Pro has run it, at about 4-5 tokens/s. See [README-metal.md](nariq/README-metal.md). |
-| CPU | Every coded operation runs on the CPU, slowly for a 27B model; GPUs older than compute capability 8.0 fall back to it. x86-64 is packaged; ARM64 has been checked on an M3 Pro only. |
-| AMD, Intel GPUs | No NariQ kernels (HIP, Vulkan, SYCL). |
+## Known limits
 
-Coded embedding lookups run on the CPU, also with a GPU. LoRA adapters on NariQ weights are rejected. Kernel tuning has
-focused on SM120 (RTX PRO 6000); on Ampere, Ada, Hopper and Apple GPUs NariQ files are slower than comparable stock
-GGUFs for now.
+- Tuned for one user: decode with 1 to 8 rows. Prompt processing uses cuBLAS F16 and is limited by the 200 W power
+  cap on this card.
+- Some fusions only apply to a single sequence and single-token decode. MTP batches take the unfused path.
+- The code has debugging switches (`NARIQ_TRELLIS_TRIAL`, `NARIQ_FA_TRIAL`) that select older paths for A/B tests.
+  They are off by default.
+- Measured on a single card, so other V100s, drivers or hosts may differ.
 
-## Build from source
+## Ideas and contributions welcome
 
-Linux with the NVIDIA CUDA toolkit:
+Anyone with ideas to make this faster or better, or who wants to carry the work on, is welcome. You do not need to
+ask first.
+- **Results from other cards are very useful:** a V100 32GB, PCIe V100s, SXM2 modules in their original servers, or
+  other Volta GPUs. Open an issue with your numbers and the exact commands.
+- **Bug reports, reviews of the CUDA code and pull requests are welcome.** A review by someone who knows CUDA would be
+  especially valuable, since no human expert has read this code yet.
+- **Forks and ports are fine too:** to other models, other quantizations or upstream. The license allows it, and
+  [NOTES.md](docs/v100/NOTES.md) lists what was already tried so you can skip the dead ends.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-cmake --build build -j 4
-./build/bin/llama-server -m /path/to/model.gguf --mmproj /path/to/projector.gguf --jinja --port 8080
-```
-
-CPU only:
-
-```sh
-cmake -S . -B build-cpu -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_METAL=OFF
-cmake --build build-cpu -j 4
-./build-cpu/bin/llama-server -m /path/to/model.gguf -ngl 0 --port 8080
-```
-
-Apple Silicon with Metal: see [README-metal.md](nariq/README-metal.md). Release packaging, the Docker image, conversion
-and the launchers: [nariq/README.md](nariq/README.md).
-
-## Guides
-
-- [Builds, packages, conversion and launchers](nariq/README.md)
-- [NariQ tensor format](nariq/FORMAT.md)
-- [CUDA qualification record](nariq/cuda-qualification.md)
-- [Metal (experimental)](nariq/README-metal.md)
+I will read everything, but as said above I am not a programmer, so answers may be slow. Good pull requests may also
+belong upstream at [nari-labs/nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp).
 
 ## Upstream and licensing
 
-General llama.cpp documentation is in [docs](docs/) and the [upstream project](https://github.com/ggml-org/llama.cpp).
-Upstream installers and distributions do not include the NariQ tensor types, and upstream llama.cpp does not endorse
-this fork.
+Everything else is upstream [nari-labs/nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp): see its README,
+kept here as [README.nari-llama.md](README.nari-llama.md). Neither Nari Labs nor the llama.cpp project are involved in or
+endorse this fork.
 
-The NariQ additions are under the same [MIT license](LICENSE) as llama.cpp. The vendored libtrellis keeps its own
-[Apache-2.0 license](ggml/src/ggml-cuda/libtrellis/LICENSE). The coded weight layout follows
-[exllamav3](https://github.com/turboderp-org/exllamav3) (MIT); see [NOTICE](nariq/NOTICE).
+This fork keeps upstream's licenses: [MIT](LICENSE) for llama.cpp and the NariQ additions, and
+[Apache-2.0](ggml/src/ggml-cuda/libtrellis/LICENSE) for the vendored libtrellis, where most of the new Volta kernels
+live. Model weights are not included or redistributed.
