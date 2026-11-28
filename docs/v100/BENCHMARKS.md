@@ -14,7 +14,10 @@ codes.
 ## Read this first: variance
 
 On this card, the same build measured minutes apart can differ by **up to 7%**.
-- The SM clock drops from 1530 MHz when cool to 1395–1447 MHz at 65–74 °C, without a throttle reason being reported.
+- In decode and in prompt processing the card draws 165–200 W and sits at the 200 W power cap. Once the HBM memory
+  reaches 85 °C, its maximum operating temperature, the driver also applies a software thermal slowdown. The SM clock
+  then moves between about 945 and 1460 MHz. An earlier version of this page said the clock dropped "without a
+  throttle reason being reported": that was wrong, see [NOTES.md](NOTES.md#how-speed-was-measured).
 - Runs at the same temperature and clock still varied: `llama-batched-bench` with one sequence gave 34.3 and 30.6
   tokens/s for the same binary.
 

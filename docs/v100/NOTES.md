@@ -51,9 +51,10 @@ it costs about 1,150 kernels and about 28 ms.
   WMMA 16×16×16 tensor-core fragments and F32 accumulation. The next chunk's codes and inputs are loaded into
   registers meanwhile. When there are fewer than 320 blocks, K is split up to 8 ways and the parts are added in a fixed
   order, so results are deterministic. No dense F16 matrix is written and cuBLAS is not called. A 9-row batch went from
-  174 to 62 ms. `NARIQ_TRELLIS_TRIAL=no-small-gemm` restores the old path.- **Prompt processing** (65 rows or more). The weights are decoded to F16 in slabs of up to 128 MiB, and cuBLAS runs
-  with F32 accumulation. The input Hadamard is fused into the F16 staging. On this card cuBLAS runs at about
-  91 TFLOPS and prompt processing is limited by the 200 W power cap.
+  174 to 62 ms. `NARIQ_TRELLIS_TRIAL=no-small-gemm` restores the old path.
+- **Prompt processing** (65 rows or more). The weights are decoded to F16 in slabs of up to 128 MiB, and cuBLAS runs
+  with F32 accumulation. The input Hadamard is fused into the F16 staging. cuBLAS was estimated at about 91 TFLOPS
+  (not measured directly), and prompt processing is limited by the 200 W power cap.
 - **Embeddings.** Coded embedding rows are decoded on the GPU, one warp per row.
 - **MTP head sharing.** When the optional MTP embedding and head weights are missing, the MTP graph uses the trunk's
   coded embedding lookup and output head. The graft script then only copies the 15 tensors of block 64 (348 MB).
@@ -94,12 +95,18 @@ kernels correct for shapes or models not tested here.
   one for prose, with 256 generated tokens each, greedy sampling and reasoning off.
 - **A/B tests interleave** the two variants on the same binary (with a runtime switch), 3 repetitions each, 4 rounds.
   Running long series one after the other gave misleading results.
-- **The clock moves with temperature.** In decode the card draws about 60 W and runs at 1530 MHz when cool, and at
-  1395–1447 MHz at 65–74 °C, with no throttle reason reported. So the same build gives 33.7–35.3 tokens/s depending on
-  how warm the card is.
-  - In prompt processing the limit is the 200 W power cap.
-  - The card's thermal limits are 83 °C (max operating), 87 °C (hardware slowdown) and 90 °C (shutdown). Our runs
-    stayed below them.
+- **Power and memory temperature set the clock.** A first reading (decode at about 60 W and 1530 MHz, no throttle
+  reason) was wrong: those samples came from model loading. Sampling every 200 ms with
+  `clocks_event_reasons.active` and `temperature.memory` shows:
+  - Decode draws 165–200 W, as much as prompt processing. It first runs into the 200 W power cap (reason `0x4`, SM
+    at about 1190–1460 MHz).
+  - After about 14 s the HBM memory reaches 85 °C, its maximum operating temperature, and the driver adds a software
+    thermal slowdown (reason `0x20`, SM at 1080–1200 MHz). The GPU core stays at 73–75 °C.
+  - Prompt processing behaves the same way: at the power cap the SM clock is about 1050–1090 MHz (median), down to
+    945 MHz once the HBM is hot; core up to 80 °C, HBM up to 86 °C.
+  - This is the likely cause of the run-to-run variance: the same build gives 33.6–35.3 tokens/s.
+  - The core limits are 83 °C (max operating), 87 °C (hardware slowdown) and 90 °C (shutdown). Over one day of runs the
+    driver also counted 24 s of hardware thermal slowdown.
 - Each change was profiled with Nsight Systems: kernel count and GPU time per token.
 
 ## What did not work
