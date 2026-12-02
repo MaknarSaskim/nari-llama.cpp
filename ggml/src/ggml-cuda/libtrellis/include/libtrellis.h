@@ -156,6 +156,11 @@ int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int
 // Use caller-produced tiles with the same layout as the group's quantizer.
 #define TQ_HAS_GEMV_DP4A_GROUP_Q8 1
 int tq_gemv_dp4a_group_q8(int n, const tq_dp4a_member* members, int rows, int had128, tq_q8_tile* q8, void* stream);
+// Four grouped rows. q8 contains prequantized inputs when x is null, otherwise it is the quantizer's
+// scratch. compact is a separate, nonoverlapping buffer of n * K / 16 tiles on the same stream.
+#define TQ_HAS_GEMV_DP4A_GROUP_FOUR 1
+int tq_gemv_dp4a_group_four(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int had128,
+                            tq_q8_tile* q8, tq_q8_tile* compact, void* stream);
 // tq_gemv_dp4a_f32_batch with a blockwise input side in the quantize launch: x_rot = c * H_B(pre * x[pin]) per
 // block of B = 1024 or 2048 inputs (pin null: no gather).
 #define TQ_HAS_GEMV_DP4A_RHT 1

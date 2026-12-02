@@ -57,24 +57,39 @@ __device__ __forceinline__ void decode_weights(const uint32_t (&w)[2 * tq::Plan<
 // One 16x16 tile at TOKENS prepacked activation rows (tiles: this input tile's rows). One row dots the masked decode
 // products with replicated activation bytes (fewer instructions per weight); several rows decode the weights once and
 // dot them with the plain bytes of each row, as the per-row cost then dominates.
-template <int BITS, int TOKENS>
+template <int BITS, int TOKENS, bool compact = false>
 __device__ __forceinline__ void packed_tile(const uint32_t (&w)[2 * tq::Plan<BITS>::ANCH], const tq::Plan<BITS>& plan,
                                             uint32_t mult, const tq_q8_tile* tiles, int q, float (&low)[TOKENS],
                                             float (&high)[TOKENS]) {
-    if constexpr (TOKENS >= TQ_DECODE_ONCE) {
+    if constexpr (compact || TOKENS >= TQ_DECODE_ONCE) {
         int v[8];
         decode_weights<BITS>(w, plan, mult, v);
         const int vlo = pack(v[0], v[1], v[2], v[3]);
         const int vhi = pack(v[4], v[5], v[6], v[7]);
+        if constexpr (compact) {
+            static_assert(TOKENS == 4);
+            const uint4* words = reinterpret_cast<const uint4*>(tiles) + 2*q;
+            const uint4 a = __ldg(words), b = __ldg(words + 1);
+            const uint32_t values[] = {a.x, a.z, b.x, b.z};
+            const uint32_t scales[] = {a.y, a.w, b.y, b.w};
 #pragma unroll
-        for (int t = 0; t < TOKENS; ++t) {
-            const auto& group = tiles[t].groups[q];
-            // scale, bias, bytes and pad in one load
-            const uint4 sa = __ldg(reinterpret_cast<const uint4*>(&group.scale));
-            const int act = static_cast<int>(sa.z);
-            const float s = 4.f * __uint_as_float(sa.x);  // the stored scale carries the replicated path's 1/4
-            low[t] = fmaf(static_cast<float>(__dp4a(vlo, act, 0)), s, low[t]);
-            high[t] = fmaf(static_cast<float>(__dp4a(vhi, act, 0)), s, high[t]);
+            for (int t = 0; t < TOKENS; ++t) {
+                const int act = static_cast<int>(values[t]);
+                const float scale = __uint_as_float(scales[t]);
+                low[t] = fmaf(static_cast<float>(__dp4a(vlo, act, 0)), scale, low[t]);
+                high[t] = fmaf(static_cast<float>(__dp4a(vhi, act, 0)), scale, high[t]);
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < TOKENS; ++t) {
+                const auto& group = tiles[t].groups[q];
+                // scale, bias, bytes and pad in one load
+                const uint4 sa = __ldg(reinterpret_cast<const uint4*>(&group.scale));
+                const int act = static_cast<int>(sa.z);
+                const float s = 4.f * __uint_as_float(sa.x);  // the stored scale carries the replicated path's 1/4
+                low[t] = fmaf(static_cast<float>(__dp4a(vlo, act, 0)), s, low[t]);
+                high[t] = fmaf(static_cast<float>(__dp4a(vhi, act, 0)), s, high[t]);
+            }
         }
         return;
     }
@@ -112,7 +127,7 @@ __device__ __forceinline__ void packed_tile(const uint32_t (&w)[2 * tq::Plan<BIT
 
 // One block's 16 outputs nt of a contiguous matrix at TOKENS prepacked rows: each warp decodes every WARPS-th input
 // tile, and the warps reduce in shared memory. post (or null) scales the outputs.
-template <int BITS, int TOKENS>
+template <int BITS, int TOKENS, bool compact = false>
 __device__ __forceinline__ void packed_block(const tq_matrix& m, const tq_q8_tile* tiles, int nt, float* out,
                                              const float* post, float (&partial)[TOKENS][WARPS][16]) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -130,7 +145,7 @@ __device__ __forceinline__ void packed_block(const tq_matrix& m, const tq_q8_til
             w[2 * i] = __ldg(tile + plan.lo[i]);
             w[2 * i + 1] = __ldg(tile + plan.hi[i]);
         }
-        packed_tile<BITS, TOKENS>(w, plan, m.mult, tiles + int64_t(k) * TOKENS, q, low, high);
+        packed_tile<BITS, TOKENS, compact>(w, plan, m.mult, tiles + int64_t(k) * (compact ? 1 : TOKENS), q, low, high);
     }
 #pragma unroll
     for (int t = 0; t < TOKENS; ++t) {
@@ -171,7 +186,7 @@ struct PackedGroup {
 };
 
 // one launch over the output tiles of every member, in member order
-template <int TOKENS>
+template <int TOKENS, bool compact = false>
 __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_packed_group(const __grid_constant__ PackedGroup g) {
 #if __CUDA_ARCH__ == 700
     __shared__ float partial[TOKENS][WARPS][16];
@@ -180,12 +195,12 @@ __global__ void __launch_bounds__(WARPS * 32, TOKENS <= 2 ? 1 : 4) gemv_packed_g
     const tq_matrix& m = g.m[i];
     const int nt = blockIdx.x - g.tile0[i];
     switch (m.bits) {
-        case 1: packed_block<1, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
-        case 2: packed_block<2, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
-        case 3: packed_block<3, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
-        case 4: packed_block<4, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
-        case 5: packed_block<5, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
-        default: packed_block<6, TOKENS>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 1: packed_block<1, TOKENS, compact>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 2: packed_block<2, TOKENS, compact>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 3: packed_block<3, TOKENS, compact>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 4: packed_block<4, TOKENS, compact>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        case 5: packed_block<5, TOKENS, compact>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
+        default: packed_block<6, TOKENS, compact>(m, g.tiles[i], nt, g.out[i], g.post[i], partial); break;
     }
 #endif
 }
@@ -776,8 +791,19 @@ extern "C" int tq_linear_dp4a(const tq_linear_args* a, void* stream) {
     return tq::check(cudaGetLastError(), "tq_linear_dp4a launch");
 }
 
+// Four interleaved rows contribute 16 (bytes, scale) pairs per input tile.
+static_assert(sizeof(tq_q8_tile) == 16 * sizeof(uint2));
+static __global__ void compact_four_input(const tq_q8_tile* input, uint2* packed, int K) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= unsigned(K)) return;
+    const int row = i % 4, group = (i / 4) % 4;
+    const size_t tile = size_t(blockIdx.y) * (K / 16) + i / 16;
+    const auto& g = input[4*tile + row].groups[group];
+    packed[16*tile + (i % 16)] = make_uint2(g.act, __float_as_uint(4.f * g.scale));
+}
+
 static int gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows,
-                           int had128, tq_q8_tile* scratch, bool quantized, void* stream) {
+                           int had128, tq_q8_tile* scratch, bool quantized, void* stream, tq_q8_tile* compact = nullptr) {
     if (n < 1 || n > GROUP_MAX || members == nullptr || (x == nullptr && !quantized) || scratch == nullptr || rows < 1 ||
         rows > 8)
         return tq::fail(TQ_E_ARG, "tq_gemv_dp4a_group: 1-8 members and 1-8 rows with buffers required");
@@ -795,7 +821,7 @@ static int gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x,
         qg.scales[i] = static_cast<const __half*>(m.block_scale);
         qg.out[i] = scratch + size_t(i) * rows * (K / 16);
         pg.m[i] = m;
-        pg.tiles[i] = qg.out[i];
+        pg.tiles[i] = compact ? compact + size_t(i) * (K / 16) : qg.out[i];
         pg.out[i] = members[i].out;
         pg.post[i] = members[i].post;
         pg.tile0[i] = tiles;
@@ -813,6 +839,13 @@ static int gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x,
         }
         if (int e = tq::check(cudaGetLastError(), "tq_gemv_dp4a_group quantize launch")) return e;
     }
+    if (compact) {
+        compact_four_input<<<dim3((unsigned(K) + threads - 1) / threads, n), threads, 0, s>>>(
+            scratch, reinterpret_cast<uint2*>(compact), K);
+        if (int e = tq::check(cudaGetLastError(), "compact_four_input launch")) return e;
+        gemv_packed_group<4, true><<<tiles, WARPS * 32, 0, s>>>(pg);
+        return tq::check(cudaGetLastError(), "compact four-row GEMV launch");
+    }
     switch (rows) {
         case 1: gemv_packed_group<1><<<tiles, WARPS * 32, 0, s>>>(pg); break;
         case 2: gemv_packed_group<2><<<tiles, WARPS * 32, 0, s>>>(pg); break;
@@ -829,6 +862,12 @@ static int gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x,
 extern "C" int tq_gemv_dp4a_group(int n, const tq_dp4a_member* members, const float* x, int64_t stride, int rows,
                                  int had128, tq_q8_tile* scratch, void* stream) {
     return gemv_dp4a_group(n, members, x, stride, rows, had128, scratch, false, stream);
+}
+
+extern "C" int tq_gemv_dp4a_group_four(int n, const tq_dp4a_member* members, const float* x, int64_t stride,
+                                     int had128, tq_q8_tile* q8, tq_q8_tile* compact, void* stream) {
+    if (!compact || compact == q8) return tq::fail(TQ_E_ARG, "four-row GEMV needs separate compact workspace");
+    return gemv_dp4a_group(n, members, x, stride, 4, had128, q8, x == nullptr, stream, compact);
 }
 
 extern "C" int tq_gemv_dp4a_group_q8(int n, const tq_dp4a_member* members, int rows, int had128, tq_q8_tile* q8,

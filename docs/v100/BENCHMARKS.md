@@ -44,6 +44,42 @@ $B -p 512 -n 128 -d 32768
 
 During prompt processing the card sits at the 200 W power cap. A 250 W cap gave no gain in an earlier test.
 
+## Four-row gate and up projections on Volta
+
+Set `NARIQ_COMPACT_FOUR=1` before starting the process to test the compact
+activation layout. The trial applies to a pair of gate and up projections with
+5,120 inputs, 17,408 outputs each and four activation rows. One CUDA kernel
+packs their quantized inputs into a stream-local buffer. In a microbenchmark
+that includes this packing cost, throughput improved by 7.5–12.9% across five
+pairs of weight bit widths.
+
+The server comparison on 1 December 2026 used the shared-MTP 3.0 bpw GGUF,
+63,488 tokens of total context, q4_0 K and V, batch and microbatch 2,048, and
+the same CUDA backend with the switch off and on. Each run warmed up for 1,024
+generated tokens. Each measured request generated 256 tokens with prompt caching
+disabled. The one-slot tests used an experimental server with adaptive MTP
+depth 2–3, n-gram lookup up to 63 and a target checkpoint on the GPU. The
+four-slot tests used target-only decoding.
+
+| Throughput (tokens/s) | Switch off | Switch on | Change |
+|---|---:|---:|---:|
+| One request, server decode | 50.87 | 52.16 | +2.53% |
+| One request, client end to end | 47.42 | 48.27 | +1.80% |
+| Four concurrent requests, aggregate client end to end | 63.98 | 65.93 | +3.04% |
+
+The single-request result covers four paired runs with three prompts per run.
+Excluding the pair in which another process used the GPU gives +1.52% at the
+client. The four-slot result covers two paired runs with two groups per run.
+The two pairs improved by 4.35% and 1.77%.
+
+All 12 pairs of single-request messages matched. On a fixed sequence, all
+32,033,280 FP32 logits matched bit for bit over the last prompt position and
+128 subsequent positions evaluated four at a time. With four concurrent requests,
+4 of 16 message pairs matched, including reasoning text. Repeats within each
+setting matched for 8 of 8 messages with the switch off and 4 of 8 with it on.
+A replay with fixed sequence IDs, positions and batch order is still needed to
+check numerical equivalence across multiple sequences.
+
 ## MTP speculative decoding
 
 The file has the MTP block grafted (`Qwen3.8-27B-NariQ-3.0bpw-MTP-shared.gguf`, see the README). Settings:

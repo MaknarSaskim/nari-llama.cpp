@@ -749,6 +749,21 @@ static void trellis_group(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             mb[i] = {ms[i], pre[i], o.rows_kind == 0 ? (const float *) o.post->data : nullptr, (float *) outs[i]};
         }
         const bool had128 = (flags[0] & TQ_HAD128_IN) != 0;
+#ifdef TQ_HAS_GEMV_DP4A_GROUP_FOUR
+        static const bool compact_four = [] {
+            const char * mode = std::getenv("NARIQ_COMPACT_FOUR");
+            return mode && std::strcmp(mode, "1") == 0;
+        }();
+        // Restrict the trial to the measured gate/up matrices. Both workspaces follow this stream's pool lifetime.
+        if (compact_four && T == 4 && n == 2 && ms[0].K == 5120 && ms[0].N == 17408 && ms[1].N == 17408) {
+            const size_t tiles = size_t(n) * (ms[0].K / 16);
+            ggml_cuda_pool_alloc<tq_q8_tile> compact(ctx.pool(), tiles);
+            ggml_cuda_pool_alloc<tq_q8_tile> q8(ctx.pool());
+            if (!pre_q8) q8.alloc(T * tiles);
+            TRELLIS_CHECK(tq_gemv_dp4a_group_four(n, mb, pre_q8 ? nullptr : (const float *) x->data, xs, had128,
+                                                   pre_q8 ? pre_q8 : q8.ptr, compact.ptr, stream));
+        } else
+#endif
 #ifdef TQ_HAS_GEMV_DP4A_GROUP_Q8
         if (pre_q8) {
             TRELLIS_CHECK(tq_gemv_dp4a_group_q8(n, mb, (int) T, had128, pre_q8, stream));
